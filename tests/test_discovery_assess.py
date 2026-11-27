@@ -1,6 +1,7 @@
 """Synthetic-only private evaluator, with network/process blocked by conftest."""
 import json
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,7 +26,7 @@ def evaluation_env(discovery_env, monkeypatch):
     calls = []
     def send(request, *, timeout_seconds, max_response_bytes):
         calls.append(json.loads(request))
-        assert timeout_seconds == 30 and max_response_bytes == assess.MAX_RESPONSE_BYTES
+        assert 0 < timeout_seconds <= assess.TIMEOUT_SECONDS and max_response_bytes == assess.MAX_RESPONSE_BYTES
         return json.dumps({'results': [
             {'id': entry['id'], 'decision': 'keep', 'label': 'Send the signed form',
              'evidence': entry['excerpt']}
@@ -65,6 +66,72 @@ def test_private_end_to_end_requires_evaluation_before_staging(evaluation_env):
         assert all('evidence' not in str(row) and '明日' not in str(row) for row in ledger)
     finally:
         conn.close()
+
+
+def test_private_transform_runs_runtime_evaluator_and_stages_with_same_host_facade(evaluation_env, monkeypatch):
+    import hermes_tingle_discovery_assess as assess
+    from hermes_tingle_plugin_input import transform_private_discovery
+
+    _, _, policy_path = evaluation_env
+    settings = json.loads(policy_path.read_text())
+    settings["private_chat_evaluation"].pop("model", None)
+    settings["private_chat_evaluation"].pop("pricing_revision", None)
+    settings["private_chat_evaluation"]["route"] = "runtime-default"
+    policy_path.write_text(json.dumps(settings))
+    default = assess.DefaultRoute(
+        "openai-api", "gpt-4o-mini", "https://api.openai.com/v1", "chat_completions"
+    )
+    pricing = assess.PricingBound(
+        "synthetic-runtime-pricing", 1, 2, (store._now() + timedelta(hours=1)).isoformat()
+    )
+    monkeypatch.setattr(assess, "resolve_profile_default", lambda: default)
+    monkeypatch.setattr(assess, "_pricing", lambda route: pricing)
+    from runtime_support import hermes_import
+    plugin_llm = hermes_import("agent.plugin_llm")
+    calls = []
+    snapshot = snapshot_for(["The signed form still needs sending"])
+    assert len(snapshot["chat_review"]["discovery"]["matches"]) == 1
+    assert not snapshot["chat_review"]["discovery"].get("_attempted")
+    def sync_caller(**kwargs):
+        calls.append(kwargs)
+        user_parts = kwargs["messages"][-1]["content"]
+        payload = json.loads(user_parts[-1]["text"])
+        content = json.dumps({"results": [{
+            "id": row["id"], "decision": "keep", "label": "Send the signed form",
+            "evidence": row["excerpt"],
+        } for row in payload["excerpts"]]})
+        response = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+            usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3),
+        )
+        return default.provider, default.model, response
+
+    llm = plugin_llm.PluginLlm(
+        plugin_id="hermes-tingle",
+        policy_loader=lambda plugin_id: plugin_llm._TrustPolicy(plugin_id=plugin_id),
+        sync_caller=sync_caller,
+    )
+    assert assess.configured(llm) is True
+    result = transform_private_discovery(
+        "hermes-tingle.private-discovery.v1",
+        {"snapshot": snapshot, "profile_timezone": "Etc/UTC"},
+        llm=llm,
+    )
+
+    assert len(calls) == 1
+    assert set(calls[0]) == {
+        "messages", "provider_override", "model_override", "profile_override",
+        "temperature", "max_tokens", "timeout", "extra_body", "task",
+    }
+    assert calls[0]["provider_override"] is None and calls[0]["model_override"] is None
+    assert calls[0]["task"] is None
+    assert 0 < calls[0]["timeout"] <= assess.TIMEOUT_SECONDS
+    assert calls[0]["max_tokens"] == assess.MAX_OUTPUT_TOKENS
+    assert snapshot["chat_review"]["discovery"].get("_attempted") is True
+    assert snapshot["chat_review"]["discovery"]["evaluation_status"] == "complete"
+    assert counts()['hermes_tingle_chat_discovery_candidates'] == 1
+    assert "The signed form still needs sending" not in json.dumps(result)
+    assert result == {"wakeAgent": False}
 
 
 @pytest.mark.parametrize('text', [

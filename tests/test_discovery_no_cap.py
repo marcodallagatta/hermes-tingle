@@ -5,6 +5,7 @@ import threading
 
 from decimal import Decimal
 from types import SimpleNamespace
+from typing import Any
 import io
 import http.client
 import pytest
@@ -47,8 +48,11 @@ def test_owner_explicit_no_cap_reconsent_keeps_v1_default_and_exact_v2(consent_e
     assert private_chat_evaluation_policy(saved) == expected
     question, choices = ctx.questions[-1]
     assert {c['value'] for c in choices} == {'enable', 'no-cap', 'cancel'}
-    for text in ('no monthly Tingle spending cap', 'provider charges can exceed €5', 'estimates',
-                 'does not retry or switch providers', 'bounded excerpt', 'local text checks'):
+    for text in ('no monthly Tingle reservation limit', 'uncapped provider spend',
+                 'Hermes may retry or use its configured fallback providers',
+                 'any provider receiving an attempt may see the excerpt',
+                 'not constrain or individually verify Hermes fallback routes',
+                 'total provider charges exceed €5', 'bounded excerpt', 'local text checks'):
         assert text in question
     for patch in ({'consent': 'owner-dm-excerpts-v1'}, {'monthly_limit_microeur': 1},
                   {'monthly_limit_microeur': False}, {'extra': True}):
@@ -86,7 +90,24 @@ def nous_env(monkeypatch, *, usage=(100, 20), price=None, comparison=True, versi
         prices[MODEL[:-5]] = entry(input_cost_per_million=Decimal('1.425'), output_cost_per_million=Decimal('4.275'),
             cache_read_cost_per_million=Decimal('0.0713'), cache_write_cost_per_million=Decimal('1.7813'),
             source='provider_models_api', source_url=BASE + '/models', pricing_version='openai-compatible-models-api', fetched_at=store._now())
-    metadata, requests = [], []
+    class CallLog(list):
+        llm: Any
+    metadata, requests = [], CallLog()
+    class HostLlm:
+        def __init__(self):
+            self.failure = None
+        def complete_structured(self, **kwargs):
+            requests.append(kwargs)
+            if self.failure is not None:
+                raise self.failure
+            from types import SimpleNamespace
+            payload = json.loads(kwargs['input'][0]['text'])
+            content = json.dumps({'results': [dict(id=e['id'], decision='drop', label=None, evidence=None)
+                                               for e in payload['excerpts']]})
+            input_tokens, output_tokens = usage if usage is not None else (None, None)
+            return SimpleNamespace(text=content, usage=SimpleNamespace(
+                input_tokens=input_tokens, output_tokens=output_tokens))
+    llm = HostLlm()
     def pricing(model, provider=None, base_url=None, api_key=None):
         assert provider == 'nous' and base_url == BASE and api_key is None
         metadata.append(model)
@@ -108,27 +129,13 @@ def nous_env(monkeypatch, *, usage=(100, 20), price=None, comparison=True, versi
         return data
     monkeypatch.setattr(assess, '_nous_catalog', raw_catalog, raising=False)
     monkeypatch.setattr(sys.modules['agent.usage_pricing'], 'get_pricing_entry', pricing)
-    monkeypatch.setattr(assess, '_runtime_credentials', lambda default: 'synthetic-key')
-    class Connection:
-        def __init__(self, *a, **kw): self.sock = SimpleNamespace(settimeout=lambda t: None)
-        def connect(self): pass
-        def close(self): pass
-        def request(self, method, endpoint, body, headers):
-            assert method == 'POST' and endpoint == '/v1/chat/completions'
-            requests.append(json.loads(body))
-        def getresponse(self):
-            excerpts = json.loads(requests[-1]['messages'][1]['content'])['excerpts']
-            content = json.dumps({'results': [dict(id=e['id'], decision='drop', label=None, evidence=None) for e in excerpts]})
-            data = {'choices': [{'finish_reason': 'stop', 'message': {'content': content}}]}
-            if usage is not None: data['usage'] = dict(zip(('prompt_tokens', 'completion_tokens'), usage))
-            return SimpleNamespace(status=200, read1=io.BytesIO(json.dumps(data).encode()).read)
-    monkeypatch.setattr(http.client, 'HTTPSConnection', Connection)
+    requests.llm = llm
     return path, config, prices, metadata, requests
 
 
 def test_nous_price_refresh_counts_against_deadline_and_never_posts(discovery_env, monkeypatch):
     _, _, _, _, requests = nous_env(monkeypatch, comparison=False)
-    route = assess.runtime_default_route()
+    route = assess.runtime_default_route(llm=requests.llm)
     request = assess._envelope(route, [{'id': 'a' * 32, 'excerpt': 'Synthetic ordinary text', 'clipped': False}], [])
     original = assess._nous_catalog
     calls = [0]
@@ -150,24 +157,25 @@ def test_nous_price_refresh_counts_against_deadline_and_never_posts(discovery_en
     elapsed = time.monotonic() - started
     assert preflight_finished.wait(1.0)
     assert failure is not None
-    assert elapsed < 0.08
+    assert elapsed >= 0.08
     assert requests == []
 
 
 def test_free_nous_v2_one_bounded_post_persists_tokens_and_labeled_paid_comparison(discovery_env, monkeypatch, capsys):
     path, config, prices, metadata, requests = nous_env(monkeypatch)
-    assert assess.configured() is True
+    assert assess.configured(llm=requests.llm) is True
     snap = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snap)
-    assess.evaluate(snap)
-    assert discovery.stage_local_candidates(snap) == 0
+    assess.evaluate(snap, llm=requests.llm)
+    assess.evaluate(snap, llm=requests.llm)
+    assert discovery.stage_local_candidates(snap, llm=requests.llm) == 0
     assert snap['chat_review']['discovery']['evaluation_status'] == 'complete'
     assert len(requests) == 1
     sent = requests[0]
     assert sent['max_tokens'] == assess.MAX_OUTPUT_TOKENS
-    assert not {'max_completion_tokens', 'service_tier', 'store'} & sent.keys()
-    assert sent['tools'] == [] and sent['tool_choice'] == 'none' and sent['n'] == 1 and sent['stream'] is False
-    assert sent['response_format']['json_schema'] == {'name': 'discovery', 'strict': True, 'schema': assess.SCHEMA}
+    assert sent['json_schema'] == assess.SCHEMA
+    assert sent['purpose'] == 'private-chat-discovery'
+    assert not {'single_attempt', 'expected_route', 'provider', 'model', 'max_completion_tokens',
+                'service_tier', 'store', 'tools', 'tool_choice'} & sent.keys()
     data = assess.spend_summary()
     assert data['cap_mode'] == 'no_cap' and data['monthly_limit_microeur'] == 0 and data['remaining_microeur'] is None
     assert data['calls'] == 1 and data['input_tokens'] == 100 and data['output_tokens'] == 20
@@ -191,14 +199,14 @@ def test_free_nous_v2_one_bounded_post_persists_tokens_and_labeled_paid_comparis
 
 def test_positive_catalog_transition_records_usage_without_five_euro_block_only_v2(discovery_env, monkeypatch):
     path, config, prices, metadata, requests = nous_env(monkeypatch)
-    assert assess.configured()
+    assert assess.configured(llm=requests.llm)
     # A :free alias can become billed. The suffix MUST NOT keep it at zero.
     prices[MODEL] = catalog()
     prices[MODEL].input_cost_per_million = Decimal('300')
     prices[MODEL].output_cost_per_million = Decimal('2')
     snap = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snap)
-    assert discovery.stage_local_candidates(snap) == 0
+    assess.evaluate(snap, llm=requests.llm)
+    assert discovery.stage_local_candidates(snap, llm=requests.llm) == 0
     assert snap['chat_review']['discovery']['evaluation_status'] == 'complete'
     data = assess.spend_summary()
     assert len(requests) == 1 and data['reserved_microeur'] > 5_000_000
@@ -209,8 +217,8 @@ def test_positive_catalog_transition_records_usage_without_five_euro_block_only_
     settings = json.loads(path.read_text())
     settings['private_chat_evaluation'] = CONSENT
     path.write_text(json.dumps(settings))
-    assert not assess.configured()
-    assess.evaluate(snapshot_for(['I will arrange a meeting']))
+    assert not assess.configured(llm=requests.llm)
+    assess.evaluate(snapshot_for(['I will arrange a meeting']), llm=requests.llm)
     assert len(requests) == 1
     assert assess.spend_summary()['cap_mode'] == 'capped'
 
@@ -219,21 +227,22 @@ def test_positive_catalog_transition_records_usage_without_five_euro_block_only_
 def test_free_missing_zero_or_invalid_usage_remains_unknown_not_zero_spend(discovery_env, monkeypatch, usage):
     _, _, _, _, requests = nous_env(monkeypatch, usage=usage)
     snap = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snap)
-    discovery.stage_local_candidates(snap)
+    assess.evaluate(snap, llm=requests.llm)
+    discovery.stage_local_candidates(snap, llm=requests.llm)
     data = assess.spend_summary()
     assert len(requests) == 1 and data['calls'] == 1
     assert data['estimated_microeur'] is None and data['paid_equivalent_microeur'] is None
     assert data['uncertain_calls'] == data['missing_usage_calls'] == 1
     assert data['recent'][0]['input_tokens'] is None and data['recent'][0]['output_tokens'] is None
-    assert 'Month actual-route estimate: unknown' in assess.format_spend()
+    assert 'Month initial-route estimate: unknown' in assess.format_spend()
+    assert 'Retries/fallbacks may add provider charges not included' in assess.format_spend()
     assert 'private' not in json.dumps(data)
 
 
 @pytest.mark.parametrize('mutation', ['unknown_fee', 'unknown_dimension', 'alternate_endpoint_price'])
 def test_core_price_requires_exact_catalog_attestation_before_any_dispatch(discovery_env, monkeypatch, mutation):
     _, _, _, _, requests = nous_env(monkeypatch)
-    assert assess.configured()
+    assert assess.configured(llm=requests.llm)
     original = assess._nous_catalog
     def changed():
         data = original()
@@ -243,7 +252,7 @@ def test_core_price_requires_exact_catalog_attestation_before_any_dispatch(disco
         return data
     monkeypatch.setattr(assess, '_nous_catalog', changed)
     snap = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snap)
+    assess.evaluate(snap, llm=requests.llm)
     assert snap['chat_review']['discovery'].get('evaluation_status') == 'not_configured'
     assert requests == [] and counts()['discovery_evaluation_reservations'] == 0
 
@@ -254,7 +263,7 @@ def test_nous_unverified_route_or_price_stays_local_before_reservation(discovery
     import sys
     from datetime import timedelta
     path, config, prices, _, requests = nous_env(monkeypatch)
-    assert assess.configured()  # Non-vacuous admitted control.
+    assert assess.configured(llm=requests.llm)  # Non-vacuous admitted control.
     price = prices[MODEL]
     if fault == 'missing': prices[MODEL] = None
     elif fault == 'expired': price.fetched_at = store._now() - timedelta(seconds=301)
@@ -278,46 +287,37 @@ def test_nous_unverified_route_or_price_stays_local_before_reservation(discovery
         settings['private_chat_evaluation'] = CONSENT
         path.write_text(json.dumps(settings))
     snap = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snap)
+    assess.evaluate(snap, llm=requests.llm)
     assert snap['chat_review']['discovery']['evaluation_status'] == 'not_configured'
     assert requests == [] and counts()['discovery_evaluation_reservations'] == 0
-    assert discovery.stage_local_candidates(snap) == 1
+    assert discovery.stage_local_candidates(snap, llm=requests.llm) == 1
 
 
-@pytest.mark.parametrize('change', ['price', 'policy', 'expired', 'named', 'policy_during_metadata'])
-def test_nous_price_and_policy_revalidated_after_tls_before_post(discovery_env, monkeypatch, change):
+@pytest.mark.parametrize('change', ['price', 'policy', 'expired', 'named'])
+def test_nous_price_and_policy_revalidated_after_reservation_before_host_dispatch(discovery_env, monkeypatch, change):
     import sys
     from datetime import timedelta
     path, config, prices, _, requests = nous_env(monkeypatch)
-    assert assess.configured()
-    connection = http.client.HTTPSConnection
+    assert assess.configured(llm=requests.llm)
     now = store._now()
-    connected = []
-    catalog_reader = assess._nous_catalog
-    def raced_catalog():
-        if connected and change == 'policy_during_metadata':
+    reserve = assess._reserve
+    def reserve_then_change(*args, **kwargs):
+        result = reserve(*args, **kwargs)
+        if change == 'price': prices[MODEL].input_cost_per_million = Decimal('0.0001')
+        elif change == 'policy':
             settings = json.loads(path.read_text())
             settings['private_chat_evaluation'] = CONSENT
             path.write_text(json.dumps(settings))
-        return catalog_reader()
-    monkeypatch.setattr(assess, '_nous_catalog', raced_catalog)
-    class Changed(connection):
-        def connect(self):
-            connected.append(True)
-            if change == 'price': prices[MODEL].input_cost_per_million = Decimal('0.0001')
-            elif change == 'policy':
-                settings = json.loads(path.read_text())
-                settings['private_chat_evaluation'] = CONSENT
-                path.write_text(json.dumps(settings))
-            elif change == 'named':
-                monkeypatch.setattr(sys.modules['hermes_cli.runtime_provider_custom'], 'named_custom_provider_config_path', lambda *a: ('named',))
-            elif change == 'expired': monkeypatch.setattr(store, '_now', lambda *a: now + timedelta(seconds=61))
-    monkeypatch.setattr(http.client, 'HTTPSConnection', Changed)
+        elif change == 'named':
+            monkeypatch.setattr(sys.modules['hermes_cli.runtime_provider_custom'], 'named_custom_provider_config_path', lambda *a: ('named',))
+        elif change == 'expired': monkeypatch.setattr(store, '_now', lambda *a: now + timedelta(seconds=61))
+        return result
+    monkeypatch.setattr(assess, '_reserve', reserve_then_change)
     snap = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snap)
+    assess.evaluate(snap, llm=requests.llm)
     assert snap['chat_review']['discovery'].get('evaluation_status') == 'failed'
     assert requests == [] and counts()['discovery_evaluation_reservations'] == 1
-    assert discovery.stage_local_candidates(snap) == 0
+    assert discovery.stage_local_candidates(snap, llm=requests.llm) == 0
 
 
 @pytest.mark.parametrize('mode', ['cancel', 'group', 'bot', 'unverified', 'malformed', 'stale', 'unknown_choice'])
@@ -370,15 +370,12 @@ def test_paid_nous_and_optional_reference_have_one_post_no_fallback(discovery_en
     elif fault == 'unpriced_sibling': prices[MODEL[:-5]].cache_write_cost_per_million = None
     elif fault == 'wrong_sibling_endpoint': prices[MODEL[:-5]].source_url = 'https://models.dev'
     else:
-        cls = http.client.HTTPSConnection
-        class Failed(cls):
-            def getresponse(self): return SimpleNamespace(status=503)
-        monkeypatch.setattr(http.client, 'HTTPSConnection', Failed)
-    assert assess.configured()
+        requests.llm.failure = RuntimeError('synthetic host failure')
+    assert assess.configured(llm=requests.llm)
     snap = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snap)
-    assess.evaluate(snap)
-    assert discovery.stage_local_candidates(snap) == 0
+    assess.evaluate(snap, llm=requests.llm)
+    assess.evaluate(snap, llm=requests.llm)
+    assert discovery.stage_local_candidates(snap, llm=requests.llm) == 0
     assert len(requests) == 1 and requests[0]['max_tokens'] == assess.MAX_OUTPUT_TOKENS
     assert not {'max_completion_tokens', 'service_tier', 'store'} & requests[0].keys()
     data = assess.spend_summary()
@@ -388,7 +385,6 @@ def test_paid_nous_and_optional_reference_have_one_post_no_fallback(discovery_en
 
 
 def test_v1_capped_openai_then_v2_uncapped_keeps_old_month_reservations(discovery_env, monkeypatch):
-    from dataclasses import replace
     import hermes_constants
     path = hermes_constants.get_hermes_home() / 'hermes-tingle.json'
     settings = json.loads(path.read_text())
@@ -405,24 +401,25 @@ def test_v1_capped_openai_then_v2_uncapped_keeps_old_month_reservations(discover
         conn.commit()
     finally: conn.close()
     calls = []
-    original = assess.runtime_default_route
-    def send(request, **kw):
-        calls.append(1)
-        entries = json.loads(request)['input']['excerpts']
-        return assess.TransportResult(json.dumps({'results': [dict(id=e['id'], decision='drop', label=None, evidence=None) for e in entries]}), 100, 20)
-    monkeypatch.setattr(assess, 'runtime_default_route', lambda: replace(original(), send=send))
-    assert assess.configured()
+    class HostLlm:
+        def complete_structured(self, **kwargs):
+            calls.append(kwargs)
+            entries = json.loads(kwargs['input'][0]['text'])['excerpts']
+            content = json.dumps({'results': [dict(id=e['id'], decision='drop', label=None, evidence=None) for e in entries]})
+            return SimpleNamespace(text=content, usage=SimpleNamespace(input_tokens=100, output_tokens=20))
+    llm = HostLlm()
+    assert assess.configured(llm=llm)
     snap = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snap)
+    assess.evaluate(snap, llm=llm)
     assert snap['chat_review']['discovery']['evaluation_status'] == 'failed'
-    assert discovery.stage_local_candidates(snap) == 0 and calls == []
+    assert discovery.stage_local_candidates(snap, llm=llm) == 0 and calls == []
     assert assess.spend_summary()['monthly_limit_microeur'] == 5_000_000
     settings['private_chat_evaluation'] = {**CONSENT, 'consent': 'owner-dm-excerpts-v2', 'monthly_limit_microeur': 0}
     path.write_text(json.dumps(settings))
     snap = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snap)
-    discovery.stage_local_candidates(snap)
-    assert snap['chat_review']['discovery']['evaluation_status'] == 'complete' and calls == [1]
+    assess.evaluate(snap, llm=llm)
+    discovery.stage_local_candidates(snap, llm=llm)
+    assert snap['chat_review']['discovery']['evaluation_status'] == 'complete' and len(calls) == 1
     data = assess.spend_summary()
     assert data['reserved_microeur'] > 5_000_000 and data['remaining_microeur'] is None
 

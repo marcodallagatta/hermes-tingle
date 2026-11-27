@@ -1,12 +1,23 @@
 from datetime import datetime, timedelta, timezone
+import json
+from types import SimpleNamespace
 
 import pytest
 
 import hermes_tingle_store as store
+import hermes_tingle_plugin_input as private_input
 import source_snapshot
 
 
 NOW = datetime(2026, 11, 23, 9, 0, tzinfo=timezone.utc)
+
+
+def _run_private_cron_review():
+    return private_input.handle_private_source_review(
+        SimpleNamespace(llm=None),
+        platform="cron",
+        user_message=source_snapshot.build_review_trigger(),
+    )
 
 
 @pytest.mark.parametrize(
@@ -654,13 +665,9 @@ def test_scan_sources_tool_does_not_run_retirement(monkeypatch):
     assert observed.get("discovery_enabled", False) is False
 
 
-def test_copied_daily_helper_invalid_config_does_not_retire_or_crash(monkeypatch, capsys):
-    from pathlib import Path
+def test_cron_hook_invalid_config_does_not_retire_or_expose_details(monkeypatch):
     import hermes_tingle_config as config
-    import hermes_tingle_discovery as discovery
-    import hermes_tingle_discovery_assess as assess
     import hermes_tingle_sources as sources
-    import hermes_tingle_wiring as wiring
 
     audit_now = datetime.now(timezone.utc).replace(microsecond=0)
     item = store.add_item(title="Synthetic old reminder", now=audit_now - timedelta(days=100))
@@ -668,43 +675,35 @@ def test_copied_daily_helper_invalid_config_does_not_retire_or_crash(monkeypatch
     def invalid_settings():
         raise ValueError("synthetic invalid profile configuration")
 
-    monkeypatch.setattr(source_snapshot, "_plugin_root", lambda: Path(__file__).resolve().parents[1])
     monkeypatch.setattr(sources, "load_settings", invalid_settings)
     monkeypatch.setattr(config, "local_timezone", invalid_settings)
-    monkeypatch.setattr(discovery, "stage_local_candidates", lambda _snapshot: None)
-    monkeypatch.setattr(assess, "evaluate", lambda _snapshot: None)
-    monkeypatch.setattr(wiring, "wire_from_runtime", lambda: None)
 
-    assert source_snapshot.main() == 0
+    result = _run_private_cron_review()
 
-    output = capsys.readouterr().out
     assert store.get_item(item["id"])["status"] == "open"
-    assert item["id"] not in output
-    assert '"source_snapshot"' in output
+    assert item["id"] not in json.dumps(result)
+    assert item["title"] not in json.dumps(result)
+    assert "synthetic invalid profile configuration" not in json.dumps(result)
+    assert "configuration is missing or invalid" in json.dumps(result).casefold()
 
 
-def test_copied_daily_helper_runs_retirement_on_valid_config(monkeypatch, capsys):
-    from pathlib import Path
-    import hermes_tingle_discovery as discovery
-    import hermes_tingle_discovery_assess as assess
+def test_cron_hook_runs_retirement_on_valid_config_without_exposing_items(monkeypatch):
     import hermes_tingle_sources as sources
-    import hermes_tingle_wiring as wiring
 
     audit_now = datetime.now(timezone.utc).replace(microsecond=0)
     item = store.add_item(title="Synthetic old reminder", now=audit_now - timedelta(days=100))
-    monkeypatch.setattr(source_snapshot, "_plugin_root", lambda: Path(__file__).resolve().parents[1])
     monkeypatch.setattr(store, "source_enabled", lambda _kind: False)
-    monkeypatch.setattr(discovery, "stage_local_candidates", lambda _snapshot: None)
-    monkeypatch.setattr(assess, "evaluate", lambda _snapshot: None)
-    monkeypatch.setattr(wiring, "wire_from_runtime", lambda: None)
+    monkeypatch.setattr(private_input, "stage_local_candidates", lambda _snapshot, **kwargs: None)
+    monkeypatch.setattr(private_input, "evaluate", lambda _snapshot, **kwargs: None)
+    monkeypatch.setattr(sources, "collect_snapshot", sources.collect_snapshot)
 
-    assert source_snapshot.main() == 0
+    result = _run_private_cron_review()
+    result_text = json.dumps(result)
 
-    output = capsys.readouterr().out
-    result = store.get_item(item["id"])
-    assert result is not None and result["status"] == "auto_closed"
-    assert item["id"] not in output
-    assert item["title"] not in output
+    stored = store.get_item(item["id"])
+    assert stored is not None and stored["status"] == "auto_closed"
+    assert item["id"] not in result_text
+    assert item["title"] not in result_text
 
 
 def test_current_source_evidence_protects_old_item_during_daily_review(monkeypatch, capsys):

@@ -212,15 +212,16 @@ def test_reviewed_chat_matches_do_not_starve_later_bounded_messages(monkeypatch)
     finally:sources.set_chat_history_interfaces(None,None)
 
 
-def test_optin_metrics_are_content_free_and_default_helper_stays_quiet(monkeypatch,capsys):
-    monkeypatch.setattr(sources,'collect_snapshot',lambda **kwargs:{'emails':[{'snippet':'private synthetic content'}]})
+def test_optin_metrics_are_content_free_and_default_helper_stays_quiet(capsys):
     source_snapshot.main(metrics=True)
     output=capsys.readouterr()
-    assert 'private synthetic content' in output.out
-    assert 'private synthetic content' not in output.err
+    assert output.out.strip() == source_snapshot.build_review_trigger()
+    assert 'private synthetic content' not in output.out + output.err
     assert 'payload_utf8_bytes' in output.err
     source_snapshot.main()
-    assert capsys.readouterr().err==''
+    output=capsys.readouterr()
+    assert output.out.strip() == source_snapshot.build_review_trigger()
+    assert output.err == ''
 
 
 def rule():

@@ -1,4 +1,4 @@
-"""Pre-run collection and isolated private discovery evaluation, then sanitized output."""
+"""Emit a content-free wake marker for Tingle's private scheduled-review hook."""
 from __future__ import annotations
 
 import json
@@ -47,7 +47,7 @@ def build_agent_input(snapshot: dict[str, Any], *, profile_timezone: str | None 
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
 
-def gate_metrics(snapshot: dict[str, Any], output: str) -> dict[str, Any]:
+def gate_metrics(snapshot: dict[str, Any], output: str, *, agent_output: str | None = None) -> dict[str, Any]:
     """Content-free measured bytes/counts, never claimed model tokens or savings."""
     keys=("due_items","emails","tracked_email_context","email_completion_signals","calendar_events","errors")
     counts={key:len(snapshot.get(key) or []) for key in keys}
@@ -55,41 +55,37 @@ def gate_metrics(snapshot: dict[str, Any], output: str) -> dict[str, Any]:
         review=snapshot.get(key) or {}
         counts[key]=len(review.get('matches') or [])
         counts['chat_discovery']=len((review.get('discovery') or {}).get('matches') or [])
-    return {'wake_agent':output!='{"wakeAgent": false}',
+    return {'wake_agent':(agent_output if agent_output is not None else output)!='{"wakeAgent": false}',
             'reasons':[key for key,value in counts.items() if value],
             'counts':counts,'payload_utf8_bytes':len(output.encode('utf-8')),
             'measurement':'script output bytes/counts, not tokens or provider usage'}
 
 
-def main(*, metrics: bool = False) -> int:
-    root = _plugin_root()
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-    from hermes_tingle_sources import collect_snapshot
-    from hermes_tingle_discovery import stage_local_candidates
-    from hermes_tingle_wiring import wire_from_runtime
-    from hermes_tingle_config import local_timezone
+def build_review_trigger() -> str:
+    """Emit a content-free marker; collection/evaluation runs in Tingle's host hook."""
+    return json.dumps(
+        {"wakeAgent": True, "tingle_source_review": True},
+        separators=(",", ":"),
+    )
 
-    wire_from_runtime()
-    try:
-        profile_timezone = local_timezone().key
-    except ValueError:
-        # Invalid profile settings block source reads; still emit the bounded
-        # configuration error rather than failing before the collector reports it.
-        profile_timezone = None
-    snapshot = collect_snapshot(now=datetime.now(timezone.utc), discovery_enabled=True)
-    try:
-        from hermes_tingle_discovery_assess import evaluate
-        evaluate(snapshot)
-        stage_local_candidates(snapshot)
-    except Exception:
-        snapshot.setdefault("diagnostics", []).append(
-            "Chat discovery staging failed; no candidate details were sent to the shared review.")
-    for line in snapshot.get("diagnostics", []):
-        print(f"hermes-tingle diagnostics: {line}", file=sys.stderr)
-    output=build_agent_input(snapshot, profile_timezone=profile_timezone)
+
+def main(*, metrics: bool = False) -> int:
+    output = build_review_trigger()
     if metrics:
-        print('hermes-tingle gate: '+json.dumps(gate_metrics(snapshot,output),sort_keys=True),file=sys.stderr)
+        print(
+            "hermes-tingle gate: "
+            + json.dumps(
+                {
+                    "wake_agent": True,
+                    "reasons": ["private_source_review_requested"],
+                    "counts": {},
+                    "payload_utf8_bytes": len(output.encode("utf-8")),
+                    "measurement": "script output bytes only; source counts and provider usage unavailable",
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
     print(output)
     return 0
 

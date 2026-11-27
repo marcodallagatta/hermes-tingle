@@ -13,6 +13,20 @@ from test_discovery_assess import snapshot_for, counts, evaluation_env, set_prov
 from hermes_tingle_config import private_chat_evaluation_policy
 
 
+class HostLlm:
+    def __init__(self, *, text='{"results": []}', failure=None):
+        self.calls = []
+        self.text = text
+        self.failure = failure
+
+    def complete_structured(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.failure:
+            raise self.failure
+        from types import SimpleNamespace
+        return SimpleNamespace(text=self.text, usage=SimpleNamespace(input_tokens=10, output_tokens=2))
+
+
 @pytest.mark.parametrize('limit,valid', [(5_000_000, True), (5_000_001, False), (True, False)])
 def test_runtime_default_policy_has_five_euro_ceiling(limit, valid):
     policy = {'enabled': True, 'consent': 'owner-dm-excerpts-v1', 'approved_by': 'telegram:42',
@@ -108,66 +122,34 @@ def test_profile_route_constructs_concrete_transport_only_with_verified_bounds(m
     bound = assess.PricingBound('synthetic-reviewed-v1', 1, 2,
                                (store._now() + timedelta(days=1)).isoformat())
     monkeypatch.setattr(assess, '_pricing', lambda route: bound)
-    route = assess.runtime_default_route()
+    route = assess.runtime_default_route(llm=HostLlm())
     assert route.model == 'own-model' and route.route == 'runtime-default'
     assert route.input_microeur_per_token == 1 and route.output_microeur_per_token == 2
     assert callable(route.send) and route.identity
 
 
-@pytest.mark.parametrize('fault', [None, 'closed_socket', 'close_error', 'redirect', 'rate_limit', 'server', 'oversized', 'timeout', 'tools'])
-def test_concrete_transport_exactly_one_bounded_tool_free_post(monkeypatch, capsys, fault):
-    import io
-    import http.client
+@pytest.mark.parametrize('fault', [None, 'provider_error', 'oversized'])
+def test_runtime_route_uses_single_bounded_tool_free_host_call(monkeypatch, fault):
     from datetime import timedelta
-    from types import SimpleNamespace
     install_core(monkeypatch, {'model': {'default': 'own-model', 'provider': 'own-provider',
                                         'base_url': 'https://api.example.invalid/v1'}})
-    default = assess.resolve_profile_default()
     bound = assess.PricingBound('synthetic-reviewed-v1', 1, 2,
                                (store._now() + timedelta(days=1)).isoformat())
     monkeypatch.setattr(assess, '_pricing', lambda route: bound)
-    monkeypatch.setattr(assess, '_runtime_credentials', lambda route: 'synthetic-key')
-    requests, connections = [], []
-    class Connection:
-        def __init__(self, host, port=None, **kw):
-            assert host == 'api.example.invalid' and kw['timeout'] <= 30
-            connections.append(self)
-            self.sock = SimpleNamespace(settimeout=lambda timeout: None)
-        def connect(self): pass
-        def close(self):
-            if fault == 'close_error': raise ValueError('PRIVATE CLOSE ERROR')
-        def request(self, method, path, body, headers):
-            assert self.auto_open == 0  # A timeout-close must never trigger an implicit reconnect.
-            requests.append((method, path, json.loads(body), headers))
-        def getresponse(self):
-            if fault == 'closed_socket': self.sock = None
-            if fault == 'timeout': raise TimeoutError('PRIVATE EXCERPT')
-            message = {'content': '{"results": []}'}
-            if fault == 'tools': message['tool_calls'] = [{'function': 'forbidden'}]
-            data = json.dumps({'choices': [{'message': message, 'finish_reason': 'stop'}]}).encode()
-            if fault == 'oversized': data = b'x' * (assess.MAX_RESPONSE_BYTES + 1)
-            return SimpleNamespace(status={'redirect': 307, 'rate_limit': 429, 'server': 503}.get(fault, 200),
-                                   read1=io.BytesIO(data).read)
-    monkeypatch.setattr(http.client, 'HTTPSConnection', Connection)
-    route = assess.runtime_default_route()
+    text = 'x' * (assess.MAX_RESPONSE_BYTES + 1) if fault == 'oversized' else '{"results": []}'
+    llm = HostLlm(text=text, failure=RuntimeError('PRIVATE EXCERPT') if fault == 'provider_error' else None)
+    route = assess.runtime_default_route(llm=llm)
     request = assess._envelope(route, [{'id': 'a' * 32, 'excerpt': 'PRIVATE EXCERPT', 'clipped': False}], [])
-    if fault not in (None, 'closed_socket', 'close_error'):
+    if fault is not None:
         with pytest.raises(ValueError, match='Private transport unavailable'):
             route.send(request, timeout_seconds=30, max_response_bytes=assess.MAX_RESPONSE_BYTES)
     else:
         assert route.send(request, timeout_seconds=30, max_response_bytes=assess.MAX_RESPONSE_BYTES).content == '{"results": []}'
-    assert len(requests) == len(connections) == 1
-    method, path, sent, headers = requests[0]
-    assert method == 'POST' and path == '/v1/chat/completions'
-    assert sent['model'] == 'own-model'
-    assert sent['tools'] == [] and sent['tool_choice'] == 'none'
-    assert sent['n'] == 1 and sent['stream'] is False and sent['store'] is False
-    assert sent['service_tier'] == 'default'
-    assert sent['max_completion_tokens'] == assess.MAX_OUTPUT_TOKENS
-    assert sent['response_format']['type'] == 'json_schema'
-    assert sent['response_format']['json_schema']['strict'] is True
-    assert headers['Authorization'] == 'Bearer ' + 'synthetic-key'
-    assert capsys.readouterr() == ('', '')
+    assert len(llm.calls) == 1
+    call = llm.calls[0]
+    assert call['max_tokens'] == assess.MAX_OUTPUT_TOKENS
+    assert call['timeout'] <= 30 and call['purpose'] == 'private-chat-discovery'
+    assert not {'single_attempt', 'expected_route', 'provider', 'model', 'api_key', 'apiKey'} & call.keys()
 
 
 def test_legacy_cues_not_starved_by_broad_unevaluated_text_or_seen_cues(discovery_env):
@@ -208,11 +190,9 @@ def test_resolved_route_change_revokes_assessment(evaluation_env, monkeypatch, w
     assert counts()['hermes_tingle_chat_discovery_candidates'] == 0
 
 
-def test_transport_inherits_profile_context_and_revalidates_after_auth(monkeypatch, capsys):
+def test_host_facade_runs_after_dispatch_revalidation_in_profile_context(monkeypatch):
     import contextvars
-    import http.client
     from datetime import timedelta
-    from types import SimpleNamespace
     profile = contextvars.ContextVar('synthetic_profile', default='WRONG')
     token = profile.set('own-profile')
     try:
@@ -222,26 +202,17 @@ def test_transport_inherits_profile_context_and_revalidates_after_auth(monkeypat
         monkeypatch.setattr(assess, '_pricing', lambda route:
             assess.PricingBound('synthetic-v1', 1, 2, 'synthetic-stable'))
         events = []
-        def credentials(route):
-            events.append(('auth', profile.get()))
-            return 'synthetic-key'
-        monkeypatch.setattr(assess, '_runtime_credentials', credentials)
-        class Connection:
-            def __init__(self, *a, **kw):
-                self.sock = SimpleNamespace(settimeout=lambda t: None)
-            def connect(self): events.append(('connect', profile.get()))
-            def request(self, *a, **kw): events.append(('SENT', profile.get()))
-            def close(self): pass
-        monkeypatch.setattr(http.client, 'HTTPSConnection', Connection)
-        def revoke_check():
-            events.append(('revalidate', profile.get()))
-            raise ValueError('PRIVATE REVOCATION')
-        route = assess.runtime_default_route()
+        class ContextHost(HostLlm):
+            def complete_structured(self, **kwargs):
+                events.append(('host-call', profile.get()))
+                return super().complete_structured(**kwargs)
+        llm = ContextHost()
+        route = assess.runtime_default_route(llm=llm)
         request = assess._envelope(route, [{'id': 'a'*32, 'excerpt': 'PRIVATE', 'clipped': False}], [])
-        with pytest.raises(ValueError, match='Private transport unavailable'):
-            route.send(request, timeout_seconds=30, max_response_bytes=32768, before_dispatch=revoke_check)
-        assert events == [('auth', 'own-profile'), ('connect', 'own-profile'), ('revalidate', 'own-profile')]
-        assert capsys.readouterr() == ('', '')
+        result = route.send(request, timeout_seconds=30, max_response_bytes=32768,
+                            before_dispatch=lambda: events.append(('revalidate', profile.get())))
+        assert result.content == '{"results": []}'
+        assert events == [('revalidate', 'own-profile'), ('host-call', 'own-profile')]
     finally:
         profile.reset(token)
 
@@ -264,70 +235,23 @@ def test_evaluate_supplies_last_dispatch_revalidation_after_transport_setup(eval
         before_dispatch()
         calls.append('NETWORK SENT')
         return '{}'
-    monkeypatch.setattr(assess, 'runtime_default_route', lambda: replace(old, route='runtime-default', send=send))
+    monkeypatch.setattr(assess, 'runtime_default_route', lambda llm=None: replace(old, route='runtime-default', send=send))
     snapshot = snapshot_for(['I will send the signed form next week'])
-    assess.evaluate(snapshot)
+    assess.evaluate(snapshot, llm=HostLlm())
     assert calls == [] and callbacks == [True]
     assert snapshot['chat_review']['discovery']['evaluation_status'] == 'failed'
     assert discovery.stage_local_candidates(snapshot) == 0
 
 
-@pytest.mark.parametrize('change', ['endpoint', 'mode', 'provider', 'actual_provider', 'missing_key'])
-def test_core_auth_resolution_cannot_reroute_or_fallback(monkeypatch, change):
-    import sys
-    from types import ModuleType
-    from contextlib import nullcontext
-    install_core(monkeypatch, {'model': {'default': 'own-model', 'provider': 'own-provider',
-                                        'base_url': 'https://api.example.invalid/v1'}})
-    default = assess.resolve_profile_default()
-    runtime = {'provider': 'own-provider', 'requested_provider': 'own-provider', 'base_url': default.base_url,
-               'api_mode': 'chat_completions', 'api_key': 'synthetic-key'}
-    field, value = {'endpoint': ('base_url', 'https://elsewhere.invalid/v1'),
-                    'mode': ('api_mode', 'codex_responses'), 'provider': ('requested_provider', 'fallback'),
-                    'actual_provider': ('provider', 'custom'),
-                    'missing_key': ('api_key', '')}[change]
-    runtime[field] = value
-    calls = []
-    module = ModuleType('hermes_cli.runtime_provider')
-    module.frozen_runtime_config = lambda cfg: nullcontext()
-    def resolve(**kw):
-        calls.append(kw)
-        return runtime
-    module.resolve_runtime_provider = resolve
-    monkeypatch.setitem(sys.modules, 'hermes_cli.runtime_provider', module)
-    with pytest.raises(ValueError, match='Private transport unavailable'):
-        assess._runtime_credentials(default)
-    assert len(calls) == 1 and calls[0]['requested'] == 'own-provider'
-
-
-def test_absolute_deadline_prevents_late_connect_dispatch(monkeypatch, capsys):
-    import http.client
-    import threading
-    import time
+def test_host_call_receives_absolute_deadline_bound(monkeypatch):
     from datetime import timedelta
-    from types import SimpleNamespace
     install_core(monkeypatch, {'model': {'default': 'own-model', 'provider': 'own-provider',
                                         'base_url': 'https://api.example.invalid/v1'}})
-    default = assess.resolve_profile_default()
     monkeypatch.setattr(assess, '_pricing', lambda route:
         assess.PricingBound('synthetic-v1', 1, 2, 'synthetic-stable'))
-    monkeypatch.setattr(assess, '_runtime_credentials', lambda route: 'synthetic-key')
-    release, finished = threading.Event(), threading.Event()
-    calls = []
-    class Connection:
-        def __init__(self, *a, **kw):
-            self.sock = SimpleNamespace(settimeout=lambda timeout: None)
-        def connect(self): release.wait(timeout=2)
-        def request(self, *a, **kw): calls.append('LATE REQUEST')
-        def close(self):
-            if release.is_set(): finished.set()
-    monkeypatch.setattr(http.client, 'HTTPSConnection', Connection)
-    route = assess.runtime_default_route()
-    request = assess._envelope(route, [{'id': 'a'*32, 'excerpt': 'PRIVATE', 'clipped': False}], [])
-    started = time.monotonic()
-    with pytest.raises(ValueError, match='Private transport unavailable'):
-        route.send(request, timeout_seconds=0.05, max_response_bytes=32768)
-    assert time.monotonic()-started < 1
-    release.set()
-    assert finished.wait(timeout=2)
-    assert calls == [] and capsys.readouterr() == ('', '')
+    llm = HostLlm()
+    route = assess.runtime_default_route(llm=llm)
+    request = assess._envelope(route, [{'id': 'a' * 32, 'excerpt': 'PRIVATE', 'clipped': False}], [])
+    route.send(request, timeout_seconds=0.05, max_response_bytes=32768)
+    assert len(llm.calls) == 1
+    assert 0 < llm.calls[0]['timeout'] <= 0.05

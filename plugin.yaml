@@ -1,11 +1,13 @@
 name: hermes-tingle
-version: "0.9.19"
+version: "0.9.20"
 requires_hermes: ">=0.23.1"
 description: Hermes Tingle commitment tracking and follow-up.
 author: Hermes Tingle contributors
 provides_tools:
   - hermes_tingle
 provides_hooks:
+  # pre_llm_call collects/evaluates Cron review data privately and returns only sanitized context.
+  - pre_llm_call
   # post_gateway_admission observer (admitted, post-auth lifecycle point):
   # records source discovery metadata; always returns None.
   - post_gateway_admission

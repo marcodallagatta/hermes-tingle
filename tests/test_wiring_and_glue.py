@@ -213,7 +213,7 @@ def test_legacy_session_db_is_opened_only_on_chat_read():
     with patch.dict("sys.modules", {"persistence_assembly": None, "hermes_state": legacy}):
         report = hermes_tingle.integrate(ctx)
 
-    assert report == {"chat_history": True, "inbound_hook": True}
+    assert report == {"chat_history": True, "inbound_hook": True, "private_discovery_hook": True}
     assert ctx.hooks["post_gateway_admission"] is wiring.observe_admitted_inbound
     assert "chat" in sources.source_capabilities()
     assert open_calls == []  # plugin registration must not open Hermes state.db
@@ -243,7 +243,7 @@ def test_unavailable_legacy_host_api_keeps_plugin_registered_without_chat_histor
     with caplog.at_level("WARNING", logger=wiring.__name__):
         report = hermes_tingle.integrate(ctx)
 
-    assert report == {"chat_history": False, "inbound_hook": True}
+    assert report == {"chat_history": False, "inbound_hook": True, "private_discovery_hook": True}
     assert "chat" not in sources.source_capabilities()
     assert ctx.hooks["post_gateway_admission"] is wiring.observe_admitted_inbound
     assert "legacy chat-history adapter unavailable" in caplog.text
@@ -405,7 +405,7 @@ class TestRegisterGlue:
 
         with patch.dict("sys.modules", {"persistence_assembly": None, "hermes_state": None}):
             report = hermes_tingle.integrate(BareCtx())
-        assert report == {"chat_history": False, "inbound_hook": False}
+        assert report == {"chat_history": False, "inbound_hook": False, "private_discovery_hook": False}
         assert sources._chat_session_resolver is None
 
     def test_integrate_wires_offered_interfaces(self):
@@ -415,6 +415,8 @@ class TestRegisterGlue:
             report = hermes_tingle.integrate(ctx)
         assert report["chat_history"] is True
         assert report["inbound_hook"] is True
+        assert report["private_discovery_hook"] is True
+        assert callable(ctx.hooks["pre_llm_call"])
         assert ctx.platform_handlers == {}
         assert ctx.hooks["post_gateway_admission"] is wiring.observe_admitted_inbound
         assert sources._chat_session_resolver is not None

@@ -26,55 +26,31 @@ def test_review_payload_exposes_profile_timezone_outside_untrusted_sources():
     assert "profile_timezone" not in result["source_snapshot"]
 
 
-def test_snapshot_main_loads_current_profile_before_source_reads(tmp_path, synthetic_settings, monkeypatch, capsys):
+def test_snapshot_main_emits_content_free_trigger_without_source_reads(monkeypatch, capsys):
     import hermes_tingle_sources as sources
     import hermes_tingle_wiring as wiring
-    (tmp_path / "hermes-tingle.json").write_text(json.dumps({**synthetic_settings, "timezone": "Asia/Tokyo"}))
-    monkeypatch.setattr(wiring, 'wire_from_runtime', lambda: {'chat_history': False})
-    calls = []
-    def collect(**kwargs):
-        calls.append(kwargs)
-        return {"emails": [{"source_id": "m-1"}]}
-    monkeypatch.setattr(sources, "collect_snapshot", collect)
-    assert source_snapshot.main() == 0
-    assert len(calls) == 1
-    assert calls[0]["discovery_enabled"] is True
-    assert calls[0]["now"].tzinfo is not None
-    assert json.loads(capsys.readouterr().out)["profile_timezone"] == "Asia/Tokyo"
-
-
-def test_snapshot_main_wires_chat_history_before_local_discovery(monkeypatch, capsys):
-    import hermes_tingle_sources as sources
-    import hermes_tingle_wiring as wiring
-    import hermes_tingle_discovery as discovery
-    calls = []
-    monkeypatch.setattr(wiring, 'wire_from_runtime', lambda: calls.append('wire') or {'chat_history': True})
-    monkeypatch.setattr(sources, 'collect_snapshot', lambda **kwargs:
-        calls.append(('collect', kwargs)) or {'chat_review': {'matches': [], 'discovery': {'matches': []}},
-            'due_items': [], 'emails': [], 'tracked_email_context': [],
-            'email_completion_signals': [], 'calendar_events': [], 'errors': []})
-    monkeypatch.setattr(discovery, 'stage_local_candidates', lambda snapshot: calls.append('stage') or 0)
-    assert source_snapshot.main() == 0
-    assert calls[0] == 'wire'
-    assert calls[1][0] == 'collect'
-    assert calls[1][1]["discovery_enabled"] is True
-    assert calls[1][1]["now"].tzinfo is not None
-    assert calls[2] == 'stage'
-    assert '"wakeAgent": false' in capsys.readouterr().out
-
-
-def test_snapshot_main_missing_config_does_not_read_sources(tmp_path, monkeypatch, capsys):
-    import hermes_tingle_sources as sources
-    (tmp_path / "hermes-tingle.json").unlink()
 
     def forbidden(*args, **kwargs):
-        raise AssertionError("invalid profile config must prevent source reads")
+        raise AssertionError("the pre-run helper must not collect or wire source data")
 
-    monkeypatch.setattr(sources, "_collect_email_candidates", forbidden)
-    monkeypatch.setattr(sources, "_read_calendars", forbidden)
+    monkeypatch.setattr(wiring, "wire_from_runtime", forbidden)
+    monkeypatch.setattr(sources, "collect_snapshot", forbidden)
+
     assert source_snapshot.main() == 0
-    output = capsys.readouterr().out
-    assert "invalid" in output.casefold() or "configuration" in output.casefold()
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"wakeAgent": True, "tingle_source_review": True}
+    assert "PRIVATE" not in captured.out and "excerpt" not in captured.out
+    assert captured.err == ""
+
+
+def test_snapshot_main_metrics_are_content_free(capsys):
+    assert source_snapshot.main(metrics=True) == 0
+    captured = capsys.readouterr()
+    metrics = json.loads(captured.err.removeprefix("hermes-tingle gate: "))
+    assert metrics["wake_agent"] is True
+    assert metrics["reasons"] == ["private_source_review_requested"]
+    assert metrics["counts"] == {}
+    assert json.loads(captured.out) == {"wakeAgent": True, "tingle_source_review": True}
 
 
 def test_source_snapshot_wakes_for_candidates_and_fences_them_as_data():

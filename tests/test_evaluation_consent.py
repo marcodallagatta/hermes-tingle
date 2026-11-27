@@ -62,11 +62,13 @@ def test_enable_discloses_then_saves_exact_valid_consent_only(consent_env):
     raw = path.read_bytes()
     def enable(question, choices):
         assert path.read_bytes() == raw
-        for text in ('OFF', 'bounded', 'private chats', 'default AI model', 'no tools',
-                     'provider may see', 'route and its pricing', '1.5 EUR/USD',
-                     'local text checks', 'no filter request', '€5', 'UTC month',
-                     'exceed €5', 'estimate', 'not your provider bill', 'sizes are limited',
-                     'does not retry or switch providers', 'does not grant chat access',
+        for text in ('OFF', 'bounded', 'private chats', 'configured default AI route', 'no tools',
+                     'Hermes may retry', 'configured fallback providers',
+                     'any provider receiving an attempt may see the excerpt',
+                     'initial route and its pricing', 'not constrain or individually verify Hermes fallback routes',
+                     '1.5 EUR/USD', 'local text checks', 'no filter request', '€5', 'monthly Tingle reservation limit',
+                     'total provider charges exceed €5', 'estimate', 'not your provider bill', 'sizes are limited',
+                     'does not use local cues as fallback', 'does not grant chat access',
                      'if chat is off', 'cannot recall'):
             assert text in question
         assert {c['value'] for c in choices} == {'enable', 'no-cap', 'cancel'}

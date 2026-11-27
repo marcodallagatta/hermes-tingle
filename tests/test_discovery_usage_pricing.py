@@ -13,6 +13,24 @@ from test_discovery_assess import evaluation_env
 from test_chat_discovery import discovery_env, message, wire
 
 
+class FakeHostLlm:
+    def __init__(self, *, failure=None):
+        self.calls = []
+        self.failure = failure
+
+    def complete_structured(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.failure:
+            raise self.failure
+        import json
+        payload = json.loads(kwargs['input'][0]['text'])
+        return SimpleNamespace(
+            text=json.dumps({'results': [dict(id=row['id'], decision='drop', label=None, evidence=None)
+                                        for row in payload['excerpts']]}),
+            usage=SimpleNamespace(input_tokens=100, output_tokens=20),
+        )
+
+
 def entry(**changes):
     values = dict(input_cost_per_million=Decimal('0.15'),
         output_cost_per_million=Decimal('0.60'),
@@ -93,7 +111,7 @@ def test_omitted_api_mode_direct_openai_resolves_effective_wire_not_chat(discove
                                     'base_url': 'https://api.openai.com/v1'}, 'codex_responses')
     default = assess.resolve_profile_default()
     assert default.api_mode == 'codex_responses'
-    assert assess.configured() is False
+    assert assess.configured(llm=FakeHostLlm()) is False
 
 
 def test_unpriced_omitted_wire_preserves_local_cues_without_reservation(discovery_env, monkeypatch):
@@ -101,11 +119,11 @@ def test_unpriced_omitted_wire_preserves_local_cues_without_reservation(discover
     pricing_core(monkeypatch, entry())
     _stub_openai_core(monkeypatch, {'provider': 'openai-api', 'default': 'gpt-4o-mini',
                                     'base_url': 'https://api.openai.com/v1'}, 'codex_responses')
-    monkeypatch.setattr(assess, '_send_runtime', lambda *a, **kw: pytest.fail('unsupported wire dispatched'))
     now = store._now()
     wire([message('I will send the signed form once the client replies.', now=now)])
     snap = {'chat_review': sources._collect_chat_matches(now=now, discovery_enabled=True)}
-    assess.evaluate(snap)
+    llm = FakeHostLlm()
+    assess.evaluate(snap, llm=llm)
     private = snap['chat_review']['discovery']
     assert private.get('evaluation_status') == 'not_configured'
     assert discovery.stage_local_candidates(snap, now=now) == 1
@@ -126,7 +144,7 @@ def test_openai_api_is_not_treated_as_codex_app_server_eligible(discovery_env, m
     # Direct API provider is not in core's openai_runtime eligibility set. Its
     # explicitly configured Chat Completions mode remains exactly that mode.
     assert route.api_mode == 'chat_completions'
-    assert assess.configured() is True
+    assert assess.configured(llm=FakeHostLlm()) is True
 
 
 @pytest.mark.parametrize('overlay,named_provider', [
@@ -142,7 +160,7 @@ def test_bare_openai_alias_stays_local_before_metadata_or_reservation(
     _stub_openai_core(monkeypatch, model_cfg, 'codex_responses')
     # Positive control: the SAME valid consent and pricing must admit the
     # registered explicit-chat route, otherwise the denied path is vacuous.
-    assert assess.configured() is True
+    assert assess.configured(llm=FakeHostLlm()) is True
     metadata.clear()
     model_cfg = {**model_cfg, 'provider': 'openai'}
     if overlay is not None:
@@ -150,17 +168,13 @@ def test_bare_openai_alias_stays_local_before_metadata_or_reservation(
     providers = {'openai': {'base_url': 'https://api.openai.com/v1',
                             'api_mode': 'chat_completions'}} if named_provider else None
     _stub_openai_core(monkeypatch, model_cfg, 'codex_responses', providers=providers)
-    sent = []
-    def fake_send(*a, **kw):
-        sent.append(1)
-        # Model the late core identity/wire rejection without credentials or I/O.
-        raise ValueError('synthetic alias route mismatch')
-    monkeypatch.setattr(assess, '_send_runtime', fake_send)
-    configured = assess.configured()
+    llm = FakeHostLlm()
+    configured = assess.configured(llm=llm)
     now = store._now()
     wire([message('I will send the signed form once the client replies.', now=now)])
     snap = {'chat_review': sources._collect_chat_matches(now=now, discovery_enabled=True)}
-    assess.evaluate(snap)
+    llm = FakeHostLlm()
+    assess.evaluate(snap, llm=llm)
     staged = discovery.stage_local_candidates(snap, now=now)
     conn = store._connect()
     try:
@@ -171,7 +185,7 @@ def test_bare_openai_alias_stays_local_before_metadata_or_reservation(
     assert snap['chat_review']['discovery'].get('evaluation_status') == 'not_configured'
     assert staged == 1
     assert reservations == 0
-    assert sent == []
+    assert llm.calls == []
     assert metadata == []
 
 
@@ -187,7 +201,7 @@ def test_named_openai_api_override_stays_local_before_pricing_or_reservation(
                  'base_url': 'https://api.openai.com/v1', 'api_mode': 'chat_completions'}
     # Positive control: identical consent/pricing with NO named entry admits.
     _stub_openai_core(monkeypatch, model_cfg, 'chat_completions')
-    assert assess.configured() is True
+    assert assess.configured(llm=FakeHostLlm()) is True
     metadata.clear()
     override = {'base_url': 'https://synthetic-proxy.invalid/v1',
                 'api_mode': 'chat_completions', 'api_key': 'SYNTHETIC_PROXY_ONLY_KEY'}
@@ -198,12 +212,13 @@ def test_named_openai_api_override_stays_local_before_pricing_or_reservation(
         _stub_openai_core(monkeypatch, model_cfg, 'chat_completions',
                           custom_providers=[{'name': 'openai-api', **override}],
                           named_path=('custom_providers', 0))
-    monkeypatch.setattr(assess, '_send_runtime', lambda *a, **kw: pytest.fail('named override must not dispatch'))
-    assert assess.configured() is False
+    llm = FakeHostLlm()
+    assert assess.configured(llm=llm) is False
     now = store._now()
     wire([message('I will send the signed form once the client replies.', now=now)])
     snap = {'chat_review': sources._collect_chat_matches(now=now, discovery_enabled=True)}
-    assess.evaluate(snap)
+    llm = FakeHostLlm()
+    assess.evaluate(snap, llm=llm)
     staged = discovery.stage_local_candidates(snap, now=now)
     conn = store._connect()
     try:
@@ -218,16 +233,16 @@ def test_named_openai_api_override_stays_local_before_pricing_or_reservation(
 
 def test_official_snapshot_enables_exact_direct_default_with_upward_eur_buffer(monkeypatch):
     calls = pricing_core(monkeypatch, entry())
-    default = assess.DefaultRoute('openai-api', 'gpt-4o-mini', 'https://api.openai.com/v1', api_key='PRIVATE KEY')
+    default = assess.DefaultRoute('openai-api', 'gpt-4o-mini', 'https://api.openai.com/v1')
     monkeypatch.setattr(assess, 'resolve_profile_default', lambda: default)
-    route = assess.runtime_default_route()
+    route = assess.runtime_default_route(llm=FakeHostLlm())
     assert (route.input_microeur_per_token, route.output_microeur_per_token) == (1, 1)
     assert 'official_docs_snapshot' in route.pricing_revision
     assert 'synthetic-snapshot-v1' in route.pricing_revision
     # No credential, source text, or private endpoint goes to metadata resolution.
     assert calls == [('gpt-4o-mini', 'openai', 'https://api.openai.com/v1', None)]
     assert '1.5' in route.pricing_revision and 'PRIVATE' not in repr(route)
-    assert all(not cached.api_key for cached in assess._PRICING_CACHE)
+    assert not hasattr(default, 'api_key')
 
 
 @pytest.mark.parametrize('changes', [
@@ -376,7 +391,6 @@ def test_buffered_pricing_provenance_is_retained_without_content(evaluation_env,
     import hermes_tingle_store as store
     import hermes_tingle_discovery as discovery
     from test_discovery_assess import snapshot_for
-    from dataclasses import replace
     _, calls, path = evaluation_env
     settings = json.loads(path.read_text())
     settings['private_chat_evaluation'].update(route='runtime-default')
@@ -386,20 +400,12 @@ def test_buffered_pricing_provenance_is_retained_without_content(evaluation_env,
     pricing_core(monkeypatch, entry())
     monkeypatch.setattr(assess, 'resolve_profile_default', lambda: assess.DefaultRoute(
         'openai-api', 'gpt-4o-mini', 'https://api.openai.com/v1'))
-    original = assess.runtime_default_route
-    def runtime():
-        def send(request, **kw):
-            calls.append(1)
-            entries = json.loads(request)['input']['excerpts']
-            return assess.TransportResult(json.dumps({'results': [dict(id=e['id'], decision='drop', label=None, evidence=None)
-                for e in entries]}), 100, 20)
-        return replace(original(), send=send)
-    monkeypatch.setattr(assess, 'runtime_default_route', runtime)
+    llm = FakeHostLlm()
     snapshot = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snapshot)
-    assert discovery.stage_local_candidates(snapshot) == 0
+    assess.evaluate(snapshot, llm=llm)
+    assert discovery.stage_local_candidates(snapshot, llm=llm) == 0
     summary = assess.spend_summary()
-    assert calls == [1] and summary['estimated_microeur'] == 120
+    assert len(llm.calls) == 1 and summary['estimated_microeur'] == 120
     assert summary['reserved_microeur'] == 24096
     assert 'official_docs_snapshot:synthetic-snapshot-v1:eur-usd1.5' in summary['recent'][0]['pricing']
     assert 'signed form' not in json.dumps(summary) and 'telegram:' not in json.dumps(summary)
@@ -449,18 +455,14 @@ def test_buffered_default_enforces_configured_lower_cap_without_retry_or_local_f
     pricing_core(monkeypatch, entry())
     monkeypatch.setattr(assess, 'resolve_profile_default', lambda: assess.DefaultRoute(
         'openai-api', 'gpt-4o-mini', 'https://api.openai.com/v1'))
-    runtime = assess.runtime_default_route
-    def fail(request, **kw):
-        calls.append(1)
-        raise TimeoutError('PRIVATE ERROR')
-    monkeypatch.setattr(assess, 'runtime_default_route', lambda: replace(runtime(), send=fail))
+    llm = FakeHostLlm(failure=TimeoutError('PRIVATE ERROR'))
     for text in ['I will send the signed form', 'I will arrange a synthetic meeting']:
         snapshot = snapshot_for([text])
-        assess.evaluate(snapshot)
-        assess.evaluate(snapshot)  # Same snapshot cannot retry.
-        assert discovery.stage_local_candidates(snapshot) == 0
+        assess.evaluate(snapshot, llm=llm)
+        assess.evaluate(snapshot, llm=llm)  # Same snapshot cannot retry.
+        assert discovery.stage_local_candidates(snapshot, llm=llm) == 0
         assert snapshot['chat_review']['discovery']['evaluation_status'] == 'failed'
-    assert calls == ([1] if cap == 24096 else [])
+    assert len(llm.calls) == (1 if cap == 24096 else 0)
     summary = assess.spend_summary()
     assert summary['reserved_microeur'] <= min(cap, 5_000_000)
     assert summary['estimated_microeur'] == summary['reserved_microeur']
@@ -479,10 +481,11 @@ def test_unpriced_direct_default_preserves_local_cue_with_no_reservation(discove
     pricing_core(monkeypatch, None)
     monkeypatch.setattr(assess, 'resolve_profile_default', lambda: assess.DefaultRoute(
         'openai-api', 'gpt-4o-mini', 'https://api.openai.com/v1'))
-    monkeypatch.setattr(assess, '_send_runtime', lambda *a, **kw: pytest.fail('unpriced dispatch'))
+    llm = FakeHostLlm()
     snapshot = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snapshot)
+    assess.evaluate(snapshot, llm=llm)
     assert discovery.stage_local_candidates(snapshot) == 1
+    assert llm.calls == []
     assert counts()['discovery_evaluation_reservations'] == 0
 
 

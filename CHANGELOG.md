@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.20 - private scheduled chat-cue evaluation
+
+- Existing scheduled source reviews now wake with a content-free marker. Tingle collects and evaluates eligible chat excerpts inside its private pre-LLM hook, stages only validated minimized candidates locally, and gives the shared review only sanitized ordinary source-review context. Raw excerpts and evaluator output are not put in Cron input or shared context.
+- Private evaluation uses Hermes' configured LLM facade. The owner-approved no-cap v2 choice accepts the configured fallback chain and retries, with uncapped provider spend; the €5 reservation choice is not a hard total-spend guarantee when host retries/fallbacks apply. Spend reports identify initial-route estimates and warn that retries/fallbacks may add charges not represented in Tingle's estimate or reservation. An initially unconfigured or unsupported evaluator leaves local cue discovery available, while a failed attempted evaluation stages no candidate. The installed helper/job was not changed as part of this candidate.
+- Local verification: required Hermes-runtime suite **2,779 passed, 5 skipped, 244 warnings** at core `caafe5389ae585ef77387a962aee05b1bcf17029`; the Cron watchdog-to-hook compatibility cases passed in both `host` and `in_process` isolation; privacy gate, compile checks and `git diff --check` passed. No live source/model run, install, service restart, commit or publication was performed.
+
 ## 0.9.19 - reliable retained chat-history wiring
 
 - Newer Hermes runtimes read retained chat history through the read-only persistence reader and apply message limits in the repository query. Older runtimes use the legacy `SessionDB` adapter only when the persistence-reader module is absent. If `hermes_state` is absent in the plugin runtime, or its import fails specifically because `hermes_constants.mkdir_under_hermes_home` is unavailable, chat history remains unavailable while the rest of Tingle registers; unrelated import failures are surfaced, and the collector reports `no_history_interface`.
