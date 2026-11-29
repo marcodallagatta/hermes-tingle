@@ -14,7 +14,7 @@ def test_lookback_A_item_linked_to_unrelated_standing_B_thread(env, monkeypatch)
     store.disable_source('calendar')
     stamp=str(int(lb.now().timestamp()*1000))
     calls=[]
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         p=json.loads(args[-1]); calls.append((args[2],p))
         if args[2]=='getProfile': return {'historyId':'100','emailAddress':'b@example.invalid'}
         if args[2]=='messages' and args[3]=='list': return {'messages':[{'id':'b-unrelated'}]}

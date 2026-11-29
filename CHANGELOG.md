@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.21 - credential-safe Gmail reads and per-profile history
+
+- Gmail metadata and date checks now go through the google-workspace CLI helper one message at a time; the plugin no longer reads the Workspace bearer token or sends its own multipart batch request. Per-ID authority checks, bounded fields, typed error results and read budgets are preserved; request volume is higher because each message is a separate CLI call.
+- Retained chat-history readers resolve the Hermes home at each read instead of once at registration, so a gateway serving multiple profiles cannot open the launch profile's history for another owner.
+- Per-message CLI reads receive the remaining scan timeout; a regression that let one read overrun the deadline was fixed with a regression test.
+- Local verification: standalone suite **2,703 passed, 32 skipped, 243 warnings**; privacy gate, compile checks and `git diff --check` passed. No live source read, install, service restart or publication was performed.
+
 ## 0.9.20 - private scheduled chat-cue evaluation
 
 - Existing scheduled source reviews now wake with a content-free marker. Tingle collects and evaluates eligible chat excerpts inside its private pre-LLM hook, stages only validated minimized candidates locally, and gives the shared review only sanitized ordinary source-review context. Raw excerpts and evaluator output are not put in Cron input or shared context.

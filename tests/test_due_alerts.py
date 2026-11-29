@@ -634,7 +634,7 @@ def test_main_emitted_alert_survives_a_flush_marker_failure(tmp_path, synthetic_
     item = store.add_item(title="Synthetic task", next_check_at="2020-01-01T00:00:00+00:00")
     events = []
     monkeypatch.setattr(due_alerts.sys, "stdout", _RecordingStdout(events))
-    def broken_marker(*args):
+    def broken_marker(*args, **kwargs):
         raise RuntimeError("synthetic database failure")
     monkeypatch.setattr(store, "mark_emission_flushed", broken_marker)
     with pytest.raises(RuntimeError, match="synthetic database failure"):

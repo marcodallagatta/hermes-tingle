@@ -25,7 +25,7 @@ def mailbox(monkeypatch):
     store.disable_source('calendar')
     current=['a@example.invalid'];calls=[]
     stamp=str(int(datetime.now(timezone.utc).timestamp()*1000))
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         p=json.loads(args[-1]);calls.append((current[0],args[2],p))
         if args[2]=='getProfile':return {'emailAddress':current[0],'historyId':'100'}
         # Gmail account requests are pinned, not allowed to drift with me.

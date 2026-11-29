@@ -94,7 +94,7 @@ def test_process_starts_owned_session_and_cleanup_failure_is_fatal(tmp_path, mon
     def launch(*args, **kwargs):
         seen.update(kwargs)
         return Process()
-    def refused(*args):
+    def refused(*args, **kwargs):
         raise PermissionError("synthetic cleanup refusal")
     monkeypatch.setattr(runner.subprocess, "Popen", launch)
     monkeypatch.setattr(runner.os, "killpg", refused)

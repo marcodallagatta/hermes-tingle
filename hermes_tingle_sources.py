@@ -158,11 +158,11 @@ _BATCH_HEADERS = {
 }
 
 
-def _metadata_batch(account, ids, profile, *, check, timeout=25):
-    """One fixed metadata chunk. Caller enforces date eligibility before this call.
+def _metadata_messages(account, ids, profile, *, check, timeout=25):
+    """Read metadata one message at a time through the google-workspace CLI.
 
-    Authority is rechecked even on helper failure. Returns validated content or
-    closed per-ID errors; raw provider/CLI error bodies never reach this result.
+    Credentials stay inside the skill helper: this module never reads a token
+    or opens a network connection. Authority is rechecked around every read.
     """
     if (profile not in _BATCH_HEADERS or not isinstance(ids,list) or not 1<=len(ids)<=20
             or any(not isinstance(mid,str) or not _BATCH_ID.fullmatch(mid) for mid in ids)
@@ -170,53 +170,46 @@ def _metadata_batch(account, ids, profile, *, check, timeout=25):
         raise SourceReadError('Invalid bounded metadata request')
     if not isinstance(account,str) or '@' not in account or any(c.isspace() for c in account):
         raise SourceReadError('Verified metadata account required')
-    check()
-    script=Path(__file__).resolve().parent/'scripts'/'gws_batch_bridge.py'
-    request=json.dumps({'mode':'metadata','userId':account,'ids':ids,'profile':profile})
-    try:
-        result=_run_json([sys.executable,str(script),request],timeout=timeout)
-    finally:
+    found = {}
+    deadline = datetime.now(timezone.utc).timestamp() + timeout
+    for mid in ids:
+        if datetime.now(timezone.utc).timestamp() >= deadline:
+            raise SourceReadError('Metadata read deadline reached')
         check()
-    if (not isinstance(result,dict) or set(result)!={'messages','errors','http_calls','inner_calls'}
-            or type(result['http_calls']) is not int or result['http_calls']!=1
-            or type(result['inner_calls']) is not int or result['inner_calls']!=len(ids)
-            or not isinstance(result['messages'],list) or not isinstance(result['errors'],list)):
-        raise SourceReadError('Invalid metadata batch response')
-    found={}
-    for item in result['messages']:
-        if not isinstance(item,dict):
-            raise SourceReadError('Invalid metadata entry')
-        mid=item.get('id'); thread=item.get('threadId'); stamp=item.get('internalDate')
-        part=item.get('payload'); labels=item.get('labelIds',[])
-        if (mid not in ids or mid in found or set(item)-{'id','threadId','internalDate','labelIds','snippet','payload'}
-                or not isinstance(thread,str) or not _BATCH_ID.fullmatch(thread)
-                or not isinstance(stamp,str) or not stamp.isascii() or not stamp.isdigit()
-                or not isinstance(labels,list) or any(not isinstance(v,str) for v in labels)
-                or ('snippet' in item and not isinstance(item['snippet'],str))
-                or not isinstance(part,dict) or set(part)!={'headers'} or not isinstance(part['headers'],list)):
+        params = json.dumps({'userId': account, 'id': mid, 'format': 'metadata',
+                             'metadataHeaders': sorted(_BATCH_HEADERS[profile]),
+                             'fields': 'id,threadId,internalDate,labelIds,snippet,payload(headers)'})
+        try:
+            item = _gws_bridge('gmail', 'users', 'messages', 'get', '--params', params,
+                               timeout=timeout)
+        except SourceReadError as exc:
+            check()
+            found[mid] = exc
+            continue
+        check()
+        if (not isinstance(item, dict) or
+                set(item) - {'id', 'threadId', 'internalDate', 'labelIds', 'snippet', 'payload'}):
+            raise SourceReadError('Unexpected metadata fields')
+        mid_seen = item.get('id')
+        thread = item.get('threadId')
+        stamp = item.get('internalDate')
+        labels = item.get('labelIds', [])
+        part = item.get('payload')
+        if (mid_seen != mid or not isinstance(thread, str) or not _BATCH_ID.fullmatch(thread)
+                or not isinstance(stamp, str) or not stamp.isascii() or not stamp.isdigit()
+                or not isinstance(labels, list) or any(not isinstance(v, str) for v in labels)
+                or ('snippet' in item and not isinstance(item['snippet'], str))
+                or not isinstance(part, dict) or set(part) != {'headers'}
+                or not isinstance(part['headers'], list)):
             raise SourceReadError('Metadata identity/date/field mismatch')
         for header in part['headers']:
-            if (not isinstance(header,dict) or set(header)!={'name','value'}
-                    or not isinstance(header['name'],str) or not isinstance(header['value'],str)
+            if (not isinstance(header, dict) or set(header) != {'name', 'value'}
+                    or not isinstance(header['name'], str) or not isinstance(header['value'], str)
                     or header['name'].casefold() not in _BATCH_HEADERS[profile]):
                 raise SourceReadError('Unexpected metadata header')
-        found[mid]=item
-    for error in result['errors']:
-        if (not isinstance(error,dict) or set(error)!={'id','status','kind'}
-                or error['id'] not in ids or error['id'] in found
-                or type(error['status']) is not int or not (error['status']==0 or 400<=error['status']<=599)
-                or error['kind'] not in ('not_found','auth','rate_limit','transient')
-                or (error['kind']=='not_found')!=(error['status']==404)
-                or (error['status']==401 and error['kind']!='auth')
-                or (error['kind']=='auth' and error['status'] not in (401,403))
-                or (error['kind']=='rate_limit' and error['status'] not in (403,429))
-                or (error['status']==429 and error['kind']!='rate_limit')):
-            raise SourceReadError('Invalid metadata error response')
-        found[error['id']]=SourceReadError('Gmail metadata '+error['kind'],kind=error['kind'])
-    if set(found)!=set(ids):
-        raise SourceReadError('Incomplete metadata batch identity set')
-    check()
+        found[mid] = item
     return found
+
 
 def _google_api(*args: str, timeout: int = 25) -> Any:
     script = _workspace_scripts() / "google_api.py"
@@ -1430,10 +1423,10 @@ def _pending_email_metadata(ids, *, now, metrics=None):
             check()
         if eligible:
             if metrics is not None:
-                metrics['metadata_http_attempts']+=1
+                metrics['metadata_http_attempts']+=len(eligible)
                 metrics['metadata_inner_attempts']+=len(eligible)
             try:
-                results=_metadata_batch(binding[0],eligible,'standing',check=check)
+                results=_metadata_messages(binding[0],eligible,'standing',check=check)
             except SourceReadError as exc:
                 check()
                 results={mid:exc for mid in eligible}

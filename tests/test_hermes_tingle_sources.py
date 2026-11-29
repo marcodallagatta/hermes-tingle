@@ -52,7 +52,7 @@ def test_snapshot_finds_unreviewed_calendar_event_after_reviewed_pages(monkeypat
     for i in range(100):
         review_current_source(sources.store, "calendar", f"one:old-{i}", "v1")
     calls = []
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         params = json.loads(args[-1])
         calls.append(params.get("pageToken"))
         if len(calls) == 1:
@@ -75,7 +75,7 @@ def test_snapshot_reports_calendar_page_cap_incomplete(monkeypatch):
     monkeypatch.setattr(sources, "_read_email_reply_checks", lambda loops: ([], []))
     monkeypatch.setattr(sources, "_read_calendars", lambda: [{"id": "one", "summary": "Personal"}])
     calls = []
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         calls.append(json.loads(args[-1]).get("pageToken"))
         return {"items": [], "nextPageToken": f"token-{len(calls)}"}
     monkeypatch.setattr(sources, "_gws_bridge", bridge)
@@ -91,7 +91,7 @@ def test_snapshot_reports_calendar_page_cap_incomplete(monkeypatch):
 @pytest.mark.parametrize("token", [None, "", "bad token", 123])
 def test_calendar_event_rejects_malformed_page_token(monkeypatch, token):
     from datetime import datetime, timezone
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"items": [], "nextPageToken": token})
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"items": [], "nextPageToken": token})
     with pytest.raises(sources.SourceReadError, match="invalid page token"):
         sources._read_calendar_events({"id": "one", "summary": "Personal"}, datetime(2026, 11, 15, tzinfo=timezone.utc), 7)
 
@@ -99,7 +99,7 @@ def test_calendar_event_rejects_malformed_page_token(monkeypatch, token):
 def test_calendar_event_rejects_repeating_page_token(monkeypatch):
     from datetime import datetime, timezone
     calls = []
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         calls.append(1)
         return {"items": [], "nextPageToken": "repeated"}
     monkeypatch.setattr(sources, "_gws_bridge", bridge)
@@ -116,7 +116,7 @@ def test_calendar_page_bound_warns_on_each_run_without_claiming_tail_coverage(mo
     monkeypatch.setattr(sources, "_read_email_reply_checks", lambda loops: ([], []))
     monkeypatch.setattr(sources, "_read_calendars", lambda: [{"id": "one", "summary": "Personal"}])
     calls = []
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         token = json.loads(args[-1]).get("pageToken")
         page = int(token) if token else 0
         calls.append(page)
@@ -144,11 +144,11 @@ def test_rearmed_reply_watch_still_requires_thread_verification(monkeypatch):
     target = now + timedelta(days=3)
     sources.store.update_item(item["id"], next_check_at=target)
     due = sources.all_due_items(now=target)
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"id": "wrong", "messages": [{"id": "sent", "labelIds": ["SENT"], "internalDate": "1000"}]})
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"id": "wrong", "messages": [{"id": "sent", "labelIds": ["SENT"], "internalDate": "1000"}]})
     checks, errors = sources._read_email_reply_checks(due)
     assert checks == [] and errors
     assert sources.store.get_item(item["id"])["reminder_count"] == 0
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"id": "thread", "messages": [{"id": "sent", "labelIds": ["SENT"], "internalDate": "1000"}]})
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"id": "thread", "messages": [{"id": "sent", "labelIds": ["SENT"], "internalDate": "1000"}]})
     checks, errors = sources._read_email_reply_checks(due)
     assert not errors and checks[0]["state"] == "no_reply"
 
@@ -192,7 +192,7 @@ def test_availability_windows_follow_profile_not_explicit_candidates(tmp_path, s
     from datetime import datetime, timezone
     (tmp_path / "hermes-tingle.json").write_text(json.dumps({**synthetic_settings, "timezone": zone, "availability_start": start, "availability_end": end}))
     monkeypatch.setattr(sources, "_read_calendars", lambda: [{"id": "one", "summary": "Personal"}])
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"items": []})
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"items": []})
     result = sources.check_calendar_availability("2026-03-08", ["19:00"], now=datetime(2026, 3, 7, tzinfo=timezone.utc))
     assert result["free_windows"] == [{"start": start, "end": end}]
     assert result["candidate_results"][0]["available"] is True
@@ -219,7 +219,7 @@ def test_availability_uses_profile_zone_and_event_instant(tmp_path, synthetic_se
     (tmp_path / "hermes-tingle.json").write_text(json.dumps({**synthetic_settings, "timezone": zone}))
     monkeypatch.setattr(sources, "_read_calendars", lambda: [{"id": "one", "summary": "Personal"}])
     calls = []
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         calls.append(json.loads(args[args.index("--params") + 1]))
         return {"items": [{"start": {"dateTime": "2026-03-08T14:00:00Z"}, "end": {"dateTime": "2026-03-08T14:30:00Z"}}]}
     monkeypatch.setattr(sources, "_gws_bridge", bridge)
@@ -234,7 +234,7 @@ def test_missing_config_never_reads_calendar_for_availability(tmp_path, monkeypa
     from datetime import datetime, timezone
     (tmp_path / "hermes-tingle.json").unlink()
     calls = []
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: calls.append(args))
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: calls.append(args))
     with pytest.raises((ValueError,sources.SourceReadError), match="config"):
         sources.check_calendar_availability("2026-03-08", ["10:00"], now=datetime(2026, 3, 7, tzinfo=timezone.utc))
     assert calls == []
@@ -245,7 +245,7 @@ def test_availability_counts_elapsed_duration_over_dst_gap(tmp_path, synthetic_s
     from datetime import datetime, timezone
     (tmp_path / "hermes-tingle.json").write_text(json.dumps({**synthetic_settings, "timezone": "America/New_York"}))
     monkeypatch.setattr(sources, "_read_calendars", lambda: [{"id": "one", "summary": "Personal"}])
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"items": [
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"items": [
         {"start": {"dateTime": "2026-03-08T07:10:00Z"}, "end": {"dateTime": "2026-03-08T07:20:00Z"}}
     ]})
     result = sources.check_calendar_availability("2026-03-08", ["01:30"], 60, now=datetime(2026, 3, 7, tzinfo=timezone.utc))
@@ -268,7 +268,7 @@ def test_ambiguous_offsetless_event_keeps_availability_incomplete(tmp_path, synt
     from datetime import datetime, timezone
     (tmp_path / "hermes-tingle.json").write_text(json.dumps({**synthetic_settings, "timezone": "America/New_York"}))
     monkeypatch.setattr(sources, "_read_calendars", lambda: [{"id": "one", "summary": "Personal"}])
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"items": [
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"items": [
         {"start": {"dateTime": "2026-11-01T01:15:00"}, "end": {"dateTime": "2026-11-01T02:15:00"}}
     ]})
     result = sources.check_calendar_availability("2026-11-01", ["03:00"], now=datetime(2026, 10, 31, tzinfo=timezone.utc))
@@ -300,7 +300,7 @@ def test_check_calendar_availability_checks_candidates_and_returns_private_free_
         ],
     }
 
-    def fake_bridge(*args):
+    def fake_bridge(*args, **kwargs):
         params = json.loads(args[args.index("--params") + 1])
         return {"items": events[params["calendarId"]]}
 
@@ -345,7 +345,7 @@ def test_availability_keeps_tentative_as_possible_but_ignores_declined_and_birth
                        "start": {"date": "2026-11-17"}, "end": {"date": "2026-11-18"}}],
     }
 
-    def fake_bridge(*args):
+    def fake_bridge(*args, **kwargs):
         params = json.loads(args[args.index("--params") + 1])
         return {"items": events[params["calendarId"]]}
 
@@ -370,7 +370,7 @@ def test_calendar_list_paginates(monkeypatch):
         {"items": [{"id": "work", "summary": "Work Alpha"}]},
     ]
 
-    def fake_bridge(*args):
+    def fake_bridge(*args, **kwargs):
         params = json.loads(args[args.index("--params") + 1])
         calls.append(params)
         return pages[len(calls) - 1]
@@ -465,7 +465,7 @@ def test_work_calendar_event_preserves_configured_workstream(monkeypatch):
         "id": "event-work", "summary": "Prepare slides", "status": "confirmed",
         "updated": "2026-11-14T10:00:00Z",
     }
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"items": [event]})
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"items": [event]})
     calendar = sources.select_calendars([{"id": "work-id", "summary": "wOrK AlPhA"}])[0]
     candidates = sources._read_calendar_events(calendar, datetime(2026, 11, 15, tzinfo=timezone.utc), 7)
 
@@ -487,7 +487,7 @@ def test_snapshot_never_exposes_configured_work_events_as_candidates(monkeypatch
     ]))
     calls = []
 
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         calendar_id = json.loads(args[args.index("--params") + 1])["calendarId"]
         calls.append(calendar_id)
         return {"items": [{"id": "event", "summary": "Prepare slides", "updated": "v1"}]}
@@ -507,7 +507,7 @@ def test_alias_matched_work_calendar_still_blocks_availability(tmp_path, synthet
     calendars = sources.select_calendars([{"id": "synthetic-work", "summary": "Lab planning"}])
     assert calendars[0]["workstream"] == "Work Alpha"
     monkeypatch.setattr(sources, "_read_calendars", lambda: calendars)
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"items": [{
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"items": [{
         "id": "synthetic-event", "status": "confirmed",
         "start": {"dateTime": "2026-11-17T10:00:00Z"},
         "end": {"dateTime": "2026-11-17T11:00:00Z"},
@@ -524,7 +524,7 @@ def test_substring_matched_work_calendar_still_blocks_availability(monkeypatch):
     monkeypatch.setattr(sources, "_read_calendars", lambda: sources.select_calendars([
         {"id": "synthetic-work", "summary": "Team WORK ALPHA planning"},
     ]))
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"items": [{
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"items": [{
         "id": "synthetic-event", "status": "confirmed",
         "start": {"dateTime": "2026-11-17T10:00:00Z"},
         "end": {"dateTime": "2026-11-17T11:00:00Z"},
@@ -574,7 +574,7 @@ def test_recent_email_scan_covers_all_mail_and_exposes_thread_direction(monkeypa
         "labels": ["SENT"],
     }
 
-    def fake_api(*args):
+    def fake_api(*args, **kwargs):
         captured["args"] = args
         return [message]
 
@@ -599,7 +599,7 @@ def test_email_completion_signal_requires_every_message_in_thread_in_trash(monke
     monkeypatch.setattr(sources.store, "list_items", lambda **kwargs: items)
     calls = []
 
-    def fake_bridge(*args):
+    def fake_bridge(*args, **kwargs):
         params = args[args.index("--params") + 1]
         calls.append(params)
         return {"id": "thread-1", "messages": [
@@ -632,7 +632,7 @@ def test_partial_thread_trash_does_not_emit_completion_signal(monkeypatch):
     monkeypatch.setattr(sources.store, "list_items", lambda **kwargs: [
         {"id": "HT-AAA111", "source_type": "email", "source_ref": "gmail:a1d5d4103d619e71d41f4d8e96798978615d95d0ed9f31a860b4524840fd8ccf/thread-1", "completion_signal": "source_email_trashed"},
     ])
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"id": "thread-1", "messages": [
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"id": "thread-1", "messages": [
         {"id": "m-1", "labelIds": ["TRASH"]},
         {"id": "m-2", "labelIds": ["INBOX"]},
     ]})
@@ -678,7 +678,7 @@ def test_snapshot_reports_when_recent_all_mail_bound_is_reached(monkeypatch):
     message = {"source_type": "email", "source_id": "m-1", "source_version": "m-1"}
     monkeypatch.setattr(sources, "MAX_GMAIL_HISTORY_PAGES", 1)
     monkeypatch.setattr(sources, "_read_gmail_profile_history_id", lambda: "101")
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"messages": [{"id": "m-1"}], "nextPageToken": "more"})
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"messages": [{"id": "m-1"}], "nextPageToken": "more"})
     mock_pending_reader(monkeypatch, lambda mid, **kwargs: message)
 
     result = sources._collect_email_candidates(
@@ -701,7 +701,7 @@ def test_availability_paginates_event_pages(monkeypatch):
         {"items": [{"id": "second", "status": "confirmed", "start": {"dateTime": "2026-11-17T18:30:00+01:00"}, "end": {"dateTime": "2026-11-17T19:00:00+01:00"}}]},
     ]
 
-    def fake_bridge(*args):
+    def fake_bridge(*args, **kwargs):
         params = json.loads(args[args.index("--params") + 1])
         calls.append(params)
         return pages[len(calls) - 1]
@@ -736,7 +736,7 @@ def test_availability_reports_incomplete_when_calendar_bound_is_exceeded(monkeyp
         {"id": "primary", "summary": "Personal"},
         {"id": "work", "summary": "Work Alpha"},
     ])
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"items": []})
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"items": []})
 
     result = sources.check_calendar_availability(
         "2026-11-17", ["19:00"], 30,
@@ -753,7 +753,7 @@ def test_availability_reports_incomplete_when_event_bound_is_exceeded(monkeypatc
 
     monkeypatch.setattr(sources, "MAX_EVENTS", 1)
     monkeypatch.setattr(sources, "_read_calendars", lambda: [{"id": "personal", "summary": "Personal"}])
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"items": [
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"items": [
         {"id": "event-1", "status": "confirmed", "start": {"dateTime": "2026-11-17T10:00:00+01:00"}, "end": {"dateTime": "2026-11-17T11:00:00+01:00"}},
         {"id": "event-2", "status": "confirmed", "start": {"dateTime": "2026-11-17T12:00:00+01:00"}, "end": {"dateTime": "2026-11-17T13:00:00+01:00"}},
     ]})
@@ -773,7 +773,7 @@ def test_ambiguous_all_day_commitment_does_not_claim_candidate_is_free(monkeypat
     import json
 
     monkeypatch.setattr(sources, "_read_calendars", lambda: [{"id": "primary", "summary": "Personal"}])
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"items": [
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"items": [
         {"id": "all-day", "summary": "Workshop", "status": "confirmed",
          "start": {"date": "2026-11-17"}, "end": {"date": "2026-11-18"}},
     ]})
@@ -790,7 +790,7 @@ def test_ambiguous_all_day_commitment_does_not_claim_candidate_is_free(monkeypat
 
 def test_calendar_policy_missing_fails_before_calendar_provider_access(tmp_path, monkeypatch):
     (tmp_path / "hermes-tingle.json").unlink()
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: pytest.fail("provider must not be called"))
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: pytest.fail("provider must not be called"))
     with pytest.raises(sources.SourceReadError, match="config"):
         sources._read_calendars()
 

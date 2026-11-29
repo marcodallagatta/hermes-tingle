@@ -884,7 +884,7 @@ def test_staging_rejects_stale_receipt(discovery_env, change):
 def test_choice_revalidates_exact_preview_owner_policy_scope_and_expiry(discovery_env, change, answer):
     candidate = staged_candidate()
     chooser_calls = []
-    def choose(*args):
+    def choose(*args, **kwargs):
         chooser_calls.append(args)
         if change == 'owner': discovery_env.user_id = '99'
         elif change == 'dm': discovery_env.chat_type = None

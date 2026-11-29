@@ -220,19 +220,18 @@ def test_actual_helper_failure_with_zero_checked_never_reports_success(env, monk
     import hermes_tingle_sources as sources
     import hermes_tingle_lookback as lb
     _yes(env[1], FakeLlm())
-    original = sources._run_json
-    def fail(argv, **kwargs):
-        if str(argv[1]).endswith('gws_batch_bridge.py'):
-            return {'dates': [], 'calls': 3, 'unverified': 1,
-                    'diagnostic': 'Gmail batch date gaps: 1/1 parts returned 503 backendError/UNAVAILABLE'}
-        return original(argv, **kwargs)
-    monkeypatch.setattr(sources, '_run_json', fail)
+    original = sources._gws_bridge
+    def fail(*args, **kwargs):
+        if json.loads(args[-1]).get('format') == 'minimal':
+            raise sources.SourceReadError('date check failed (503)', kind='transient')
+        return original(*args, **kwargs)
+    monkeypatch.setattr(sources, '_gws_bridge', fail)
     out = plugin.handle_command(env[1], '', source=env[0])
     assert 'did not complete' in out and 'date checks' in out
     assert 'Nothing was added' in out and 'lookback start 30' in out
     conn = lb.connect(); scan = conn.execute('SELECT * FROM scans').fetchone(); conn.close()
     assert scan['checked'] == scan['staged'] == 0
-    assert scan['coverage'].startswith('Partial') and '503' in scan['error_detail']
+    assert scan['coverage'].startswith('Partial') and 'date checks unverified' in scan['error_detail']
     assert not store.list_items()
 
 

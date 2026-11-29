@@ -143,6 +143,23 @@ def test_runtime_wires_bounded_persistence_reader(monkeypatch, tmp_path):
     assert calls["reader_targets"] == [tmp_path, tmp_path]
 
 
+def test_persistence_reader_resolves_profile_for_each_read(monkeypatch, tmp_path):
+    calls = {}
+    _install_fake_persistence_reader(monkeypatch, tmp_path, calls)
+
+    second_profile = tmp_path / "profile-b"
+    current = [tmp_path]
+    monkeypatch.setattr(sys.modules["hermes_constants"], "get_hermes_home",
+                        lambda: current[0])
+    report = wiring.wire_from_runtime()
+    assert report["chat_history"] is True
+
+    current[0] = second_profile
+    sources._chat_session_resolver("telegram", "1001")
+
+    assert calls["reader_targets"] == [second_profile]
+
+
 def test_persistence_reader_failure_is_not_silently_fallbacked(monkeypatch, tmp_path):
     calls = {}
     _install_fake_persistence_reader(monkeypatch, tmp_path, calls, fail_open=True)

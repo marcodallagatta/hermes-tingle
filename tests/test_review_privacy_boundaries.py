@@ -28,7 +28,7 @@ def test_unqualified_standing_candidate_allows_new_account_body(env, monkeypatch
     account=['a@example.invalid']
     stamp=str(int(lb.now().timestamp()*1000))
     calls=[]
-    def fake(*args):
+    def fake(*args, **kwargs):
         p=json.loads(args[-1]); calls.append((account[0],p))
         if args[2]=='getProfile':
             return {'historyId':'100'} if p.get('fields')=='historyId' else {'emailAddress':account[0]}
@@ -57,7 +57,7 @@ def test_unqualified_standing_candidate_allows_new_account_body(env, monkeypatch
 def test_accepted_long_exact_reference_is_truncated(env, monkeypatch):
     orig=sources._gws_bridge
     tid='t'*250
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         p=json.loads(args[-1]); result=orig(*args)
         if args[2]=='threads': result['id']=tid
         elif isinstance(result,dict) and result.get('threadId')=='t1': result['threadId']=tid

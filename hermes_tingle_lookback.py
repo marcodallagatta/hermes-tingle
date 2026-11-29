@@ -206,68 +206,39 @@ def provider(conn, scan_id, source, expected, *args):
 
 
 def provider_dates(conn, scan_id, source, expected, ids):
-    """Content-free 20-ID chunks; every retry consumes the existing read budget."""
+    """Per-message date checks through the workspace CLI; every read costs budget."""
     stamps, gaps = {}, []
-    script = Path(__file__).resolve().parent / 'scripts' / 'gws_batch_bridge.py'
     for offset in range(0, len(ids), 20):
         chunk = ids[offset:offset + 20]
         authorize_scan(conn, scan_id, source, expected, reading=True)
         budget = _read_budget.get()
         if budget is not None:
-            # Reserve the worst case before entering the helper, so hidden retries
-            # cannot overrun the cap. Each helper also has a 20-second ceiling.
             remaining = (budget['deadline'] - now()).total_seconds()
-            if remaining <= 0 or budget['calls'] + 3 > 250:
+            if remaining <= 0 or budget['calls'] + len(chunk) > 250:
                 gaps.append('Date read time/call budget reached')
                 break
-            timeout = min(25, remaining)
-            budget['calls'] += 3
-            budget['inner_calls'] = budget.get('inner_calls',0)+3*len(chunk)
-        else:
-            timeout = 25
-        payload = json.dumps({'userId': _account_user.get(), 'ids': chunk})
-        try:
-            result = sources._run_json([sys.executable, str(script), payload], timeout=timeout)
-        except sources.SourceReadError:
+        unverified = 0
+        for mid in chunk:
             authorize_scan(conn, scan_id, source, expected, reading=True)
-            # Timeout/failed helpers have no trustworthy response, but successful
-            # earlier chunks remain usable. Do not repeat an unknown operation.
-            gaps.append('Date metadata helper did not complete')
-            continue
-        authorize_scan(conn, scan_id, source, expected, reading=True)
-        # Accept legacy full-success responses from existing injected bridges.
-        if isinstance(result, list):
-            entries, calls, missing, diagnostic = result, 1, 0, ''
-            inner_calls = len(chunk)
-        elif isinstance(result, dict):
-            entries = result.get('dates')
-            calls, missing = result.get('calls'), result.get('unverified')
-            diagnostic = result.get('diagnostic')
-            inner_calls = result.get('inner_calls', calls*len(chunk) if type(calls) is int else None)
-            if (type(calls) is not int or not 1 <= calls <= 3 or type(missing) is not int
-                    or not 0 <= missing <= len(chunk) or not isinstance(diagnostic, str)
-                    or type(inner_calls) is not int or not len(chunk)<=inner_calls<=3*len(chunk)):
-                raise sources.SourceReadError('Invalid batch date response')
-        else:
-            raise sources.SourceReadError('Invalid batch date response')
-        if not isinstance(entries, list) or len(entries) + missing != len(chunk):
-            raise sources.SourceReadError('Invalid batch date response')
-        found = set()
-        for entry in entries:
-            mid = entry.get('id') if isinstance(entry, dict) else None
-            if mid not in chunk or mid in found:
-                raise sources.SourceReadError('Batch date identity mismatch')
-            found.add(mid)
-            stamps[mid] = entry.get('internalDate')
-        if budget is not None:
-            budget['calls'] -= 3 - calls
-            budget['inner_calls'] -= 3*len(chunk)-inner_calls
-        if missing:
-            # Helper-generated diagnostic is count/status only, never provider bodies.
-            # Keep even a corrupted helper from reflecting identifiers into replies.
-            statuses = re.findall(r'(?<![0-9])(?:429|503|[45][0-9]{2})(?![0-9])', diagnostic)
-            detail = ', '.join(sorted(set(statuses))) or 'read failure'
-            gaps.append(f'{missing}/{len(chunk)} date checks unverified ({detail})')
+            try:
+                data = provider(conn, scan_id, source, expected,
+                                'gmail', 'users', 'messages', 'get', '--params',
+                                json.dumps({'userId': 'me', 'id': mid,
+                                            'format': 'minimal', 'fields': 'id,internalDate'}))
+            except sources.SourceReadError:
+                authorize_scan(conn, scan_id, source, expected, reading=True)
+                unverified += 1
+                continue
+            authorize_scan(conn, scan_id, source, expected, reading=True)
+            stamp = data.get('internalDate') if isinstance(data, dict) else None
+            if (data.get('id') if isinstance(data, dict) else None) != mid:
+                raise sources.SourceReadError('Date metadata identity mismatch')
+            if (not isinstance(stamp, str) or not stamp.isascii()
+                    or not stamp.isdigit() or len(stamp) < 10):
+                raise sources.SourceReadError('Untrustworthy date metadata')
+            stamps[mid] = stamp
+        if unverified:
+            gaps.append(f'{unverified}/{len(chunk)} date checks unverified (read failure)')
     return stamps, gaps
 
 
@@ -282,13 +253,13 @@ def provider_metadata(conn, scan_id, source, expected, ids):
         timeout=25
         if budget is not None:
             remaining=(budget['deadline']-now()).total_seconds()
-            if remaining<=0 or budget['calls']>=250:
+            if remaining<=0 or budget['calls']+len(chunk)>250:
                 raise sources.SourceReadError('Scan time/call budget reached; coverage incomplete')
             timeout=min(timeout,remaining)
-            # Reserve before launch: a timeout may have reached every inner request.
-            budget['calls']+=1
+            # One CLI call per message; reserve the whole chunk before starting it.
+            budget['calls']+=len(chunk)
             budget['inner_calls']=budget.get('inner_calls',0)+len(chunk)
-        result=sources._metadata_batch(_account_user.get(),chunk,'lookback',check=check,timeout=timeout)
+        result=sources._metadata_messages(_account_user.get(),chunk,'lookback',check=check,timeout=timeout)
         for mid in chunk:
             check()
             yield mid,result[mid]
@@ -1475,7 +1446,7 @@ def _run_scan(ctx, source, expected, days, *, grant_assess):
                         eligible.append(message_id)
                 for message_id,data in provider_metadata(conn,scan_id,source,expected,eligible):
                     if isinstance(data,sources.SourceReadError):
-                        error_detail='Some metadata checks failed ('+str(data.kind)+')'
+                        error_detail='Some metadata checks failed ('+sources._classify_read_error(data)+')'
                         coverage='Partial coverage: metadata unavailable for some date-verified messages.'
                         continue
                     minimal={'internalDate':dates[message_id]}

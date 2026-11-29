@@ -44,7 +44,7 @@ def test_consented_chat_reader_failure_reports_incomplete_coverage_without_detai
     store.enable_source('chat', lookback_days=7, enabled_by='synthetic')
     store.grant_chat_consent('telegram:42', lookback_days=7, granted_by='synthetic')
     store.add_item(title='Synthetic gym contract', next_check_at=datetime.now(timezone.utc)+timedelta(days=2))
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError('synthetic failure')
     sources.set_chat_history_interfaces(fail, lambda *a, limit=None: [])
     try:

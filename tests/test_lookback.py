@@ -29,7 +29,7 @@ def env(tmp_path, synthetic_settings, monkeypatch):
     sender=SimpleNamespace(platform='telegram',user_id='42',chat_id='42',chat_type='dm',is_bot=False)
     calls=[]
     stamp=str(int((lb.now()-timedelta(days=1)).timestamp()*1000))
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         params=json.loads(args[-1]);calls.append((args,params))
         if args[2]=='getProfile':return {'emailAddress':'owner@example.invalid'}
         if args[2]=='threads':return {'id':'t1','messages':[{'id':'m1'}]}
@@ -39,20 +39,6 @@ def env(tmp_path, synthetic_settings, monkeypatch):
         return {'id':'m1','internalDate':stamp,'threadId':'t1','labelIds':['INBOX'],
                 'snippet':'Could you review the revised contract?','payload':{'headers':[{'name':'Subject','value':'Review request'}]}}
     monkeypatch.setattr(sources,'_gws_bridge',bridge)
-    original_run_json=sources._run_json
-    def run_json(argv,**kwargs):
-        if len(argv)>1 and str(argv[1]).endswith('gws_batch_bridge.py'):
-            payload=json.loads(argv[-1])
-            if payload.get('mode')=='metadata':
-                items=[sources._gws_bridge('gmail','users','messages','get','--params',json.dumps({
-                    'userId':payload['userId'],'id':mid,'format':'metadata',
-                    'metadataHeaders':(['From','To','Subject','Date'] + (['List-Id','List-Unsubscribe','Auto-Submitted'] if payload['profile']=='lookback' else []))})) for mid in payload['ids']]
-                return {'messages':items,'errors':[],'http_calls':1,'inner_calls':len(payload['ids'])}
-            calls.append((['batch','messages','get'],
-                          {'ids':payload['ids'],'format':'minimal','userId':payload['userId']}))
-            return [{'id':mid,'internalDate':stamp} for mid in payload['ids']]
-        return original_run_json(argv,**kwargs)
-    monkeypatch.setattr(sources,'_run_json',run_json)
     class Ctx:
         def __init__(self):
             self.messages = []
@@ -128,7 +114,7 @@ def test_scan_with_no_leads_completes_and_reassures_once(env, monkeypatch):
     ctx.answers = ["scan"]
     original = sources._gws_bridge
 
-    def empty_inbox(*args):
+    def empty_inbox(*args, **kwargs):
         if args[3] == "list":
             return {"messages": []}
         return original(*args)
@@ -192,7 +178,8 @@ def test_scan_isolated_private_consumed_and_bounded_body(env):
     assert snapshot()==before
     assert scan['state']=='consumed' and scan['listed']==scan['checked']==scan['staged']==1
     assert len([x for x in env[2] if x[1].get('format')=='full'])==1
-    assert env[2][2][1]['format']=='minimal' and env[2][2][1]['ids']==['m1']
+    date_reads=[p for _,p in env[2] if p.get('fields')=='id,internalDate']
+    assert date_reads and all(p['id']=='m1' for p in date_reads)
     assert all(x[1]['userId']=='owner@example.invalid' for x in env[2][1:])
     assert not store.list_items()
     assert json.loads(plugin.handle_tool(None,{'action':'get','item_id':c['id']}))['success'] is False
@@ -202,21 +189,21 @@ def test_scan_isolated_private_consumed_and_bounded_body(env):
     assert 'Review request' not in plugin.handle_command(env[1],f"lookback list {scan['id']}",source=env[0])
 
 
-def test_first_pass_date_checks_use_one_batch_call(env):
-    scan,c=run(env)
-    batches=[p for _,p in env[2] if 'ids' in p]
-    per_message=[p for _,p in env[2] if p.get('fields')=='id,internalDate']
-    assert len(batches)==1 and batches[0]['ids']==['m1']
-    # The one remaining date read is the second-pass thread member, not a first-pass date check.
-    assert len(per_message)==1
-    assert batches[0]['userId']=='owner@example.invalid'
+def test_first_pass_date_checks_use_one_cli_call_per_message(env):
+    run(env)
+    date_reads=[p for _,p in env[2] if p.get('fields')=='id,internalDate']
+    # First pass plus the second-pass thread-member date read; both are per-message.
+    assert len(date_reads)==2 and all(p['id']=='m1' for p in date_reads)
+    assert date_reads[0]['userId']=='owner@example.invalid'
 
 
-def test_hundred_ids_use_five_bounded_batch_date_calls(env,monkeypatch):
+def test_hundred_ids_use_one_bounded_cli_date_call_each(env,monkeypatch):
     ids=[f'm{i}' for i in range(100)]
     stamp=env[4]
-    def bridge(*args):
+    requests=[]
+    def bridge(*args, **kwargs):
         p=json.loads(args[-1])
+        if p.get('format')=='minimal':requests.append(p['id'])
         if args[2]=='getProfile':return {'emailAddress':'owner@example.invalid'}
         if args[3]=='list':return {'messages':[{'id':mid} for mid in ids]}
         mid=p['id']
@@ -226,10 +213,9 @@ def test_hundred_ids_use_five_bounded_batch_date_calls(env,monkeypatch):
                                       {'name':'List-Id','value':'noise.example.invalid'}]}}
     monkeypatch.setattr(sources,'_gws_bridge',bridge)
     run(env)
-    batches=[p for _,p in env[2] if 'ids' in p]
-    assert len(batches)==5 and all(len(batch['ids'])==20 for batch in batches)
-    assert [mid for batch in batches for mid in batch['ids']] == ids
-    assert not [p for _,p in env[2] if p.get('fields')=='id,internalDate']
+    assert requests == ids
+    assert all(p['format']=='minimal' and p['fields']=='id,internalDate'
+               for p in env[2] if p.get('fields')=='id,internalDate')
 
 
 @pytest.mark.parametrize('change',[{'user_id':'other'},{'chat_type':'group'},{'is_bot':True}])
@@ -285,7 +271,7 @@ def test_prelock_revocation_never_probes(env,monkeypatch):
 
 def test_midread_policy_change_stops_metadata(env,monkeypatch,tmp_path):
     original=sources._gws_bridge
-    def change(*args):
+    def change(*args, **kwargs):
         value=original(*args)
         (tmp_path/'hermes-tingle.json').write_text(json.dumps({**env[3],'delivery':'telegram:99'}))
         return value
@@ -303,20 +289,20 @@ def test_invalid_range_no_read(env,days):
 
 @pytest.mark.parametrize('offset',[-31,1])
 def test_timestamp_preflight_blocks_old_or_future_metadata(env,monkeypatch,offset):
-    original=sources._run_json
-    def shifted(argv,**kwargs):
-        result=original(argv,**kwargs)
-        if len(argv)>1 and str(argv[1]).endswith('gws_batch_bridge.py'):
+    original=sources._gws_bridge
+    def shifted(*args,**kwargs):
+        value=original(*args,**kwargs)
+        if json.loads(args[-1]).get('format') in ('minimal','metadata'):
             stamp=str(int((lb.now()+timedelta(days=offset)).timestamp()*1000))
-            return [dict(item,internalDate=stamp) for item in result]
-        return result
-    monkeypatch.setattr(sources,'_run_json',shifted)
+            value=dict(value,internalDate=stamp)
+        return value
+    monkeypatch.setattr(sources,'_gws_bridge',shifted)
     scan,c=run(env);assert c is None and scan['staged']==0 and len(env[2])==3
 
 
 def test_provider_failure_audit_only(env,monkeypatch):
     before=snapshot()
-    monkeypatch.setattr(sources,'_gws_bridge',lambda *a: {'error':'private account detail'})
+    monkeypatch.setattr(sources,'_gws_bridge',lambda *a,**k: {'error':'private account detail'})
     text=plugin.handle_command(env[1],'lookback start 7',source=env[0])
     assert 'failed' in text and 'private account detail' not in text
     assert snapshot()==before
@@ -331,7 +317,7 @@ def test_discard_never_purges_standing(env):
 
 def test_revoke_during_provider_read_discards_previously_staged(env,monkeypatch):
     original=sources._gws_bridge
-    def revoke(*args):
+    def revoke(*args, **kwargs):
         value=original(*args)
         conn=lb.connect();row=conn.execute('SELECT id FROM scans').fetchone();conn.close()
         assert 'revoked' in plugin.handle_command(env[1],f'lookback revoke {row[0]}',source=env[0])
@@ -344,7 +330,7 @@ def test_revoke_during_provider_read_discards_previously_staged(env,monkeypatch)
 
 def test_revoke_during_accept_confirmation_stops_shared_write(env):
     scan,c=run(env)
-    def cancel(*args):
+    def cancel(*args, **kwargs):
         plugin.handle_command(None,f'lookback revoke {scan["id"]}',source=env[0])
         return 'accept'
     env[1].ask_choice=cancel
@@ -363,7 +349,7 @@ def test_disable_reenable_invalidates_old_candidates(env):
 
 def test_partial_cap_disclosed(env,monkeypatch):
     original=sources._gws_bridge
-    def read(*args):
+    def read(*args, **kwargs):
         value=original(*args)
         if len(args)>3 and args[2]=='messages' and args[3]=='list':value['nextPageToken']='another-page'
         return value
@@ -402,7 +388,7 @@ def test_body_context_is_private_paginated_not_dumped_in_list(env):
 
 def test_list_mail_noise_skips_bodies_but_discloses_flag(env,monkeypatch):
     original=sources._gws_bridge
-    def read(*args):
+    def read(*args, **kwargs):
         result=original(*args)
         if json.loads(args[-1]).get('format')=='metadata':result['payload']['headers'].append({'name':'List-Id','value':'newsletter'})
         return result
@@ -443,7 +429,7 @@ def test_legacy_unqualified_body_blocks_conservatively(env):
 
 def test_failed_body_attempt_still_deduped_and_disclosed(env,monkeypatch):
     original=sources._gws_bridge
-    def read(*args):
+    def read(*args, **kwargs):
         if json.loads(args[-1]).get('format')=='full':
             env[2].append((args,json.loads(args[-1])))
             raise sources.SourceReadError('lost response')
@@ -458,7 +444,7 @@ def test_failed_body_attempt_still_deduped_and_disclosed(env,monkeypatch):
 
 def test_missing_label_ids_do_not_abort_the_scan(env,monkeypatch):
     original=sources._gws_bridge
-    def read(*args):
+    def read(*args, **kwargs):
         value=original(*args)
         if json.loads(args[-1]).get('format')=='metadata':
             value.pop('labelIds',None)
@@ -471,7 +457,7 @@ def test_missing_label_ids_do_not_abort_the_scan(env,monkeypatch):
 
 def test_body_account_change_fails_before_full_read(env,monkeypatch):
     original=sources._gws_bridge;identities=[]
-    def read(*args):
+    def read(*args, **kwargs):
         value=original(*args)
         if args[2]=='getProfile':
             identities.append(1)
@@ -485,7 +471,7 @@ def test_body_account_change_fails_before_full_read(env,monkeypatch):
 
 def test_failed_scan_stores_and_shows_exception_detail(env,monkeypatch):
     original=sources._gws_bridge;identities=[]
-    def read(*args):
+    def read(*args, **kwargs):
         value=original(*args)
         if args[2]=='getProfile':
             identities.append(1)
@@ -504,22 +490,22 @@ def test_failed_scan_stores_and_shows_exception_detail(env,monkeypatch):
 
 def test_failure_detail_is_one_bounded_line(env,monkeypatch):
     original=sources._gws_bridge
-    def read(*args):
+    def read(*args, **kwargs):
         if json.loads(args[-1]).get('format')=='metadata':
             raise sources.SourceReadError('bad\nresponse ' + 'A'*500)
         return original(*args)
     monkeypatch.setattr(sources,'_gws_bridge',read)
     scan,c=run(env)
-    assert c is None and 'failed' in scan['coverage']
+    assert c is None and 'metadata' in scan['coverage']
     conn=lb.connect()
     stored=conn.execute('SELECT error_detail FROM scans WHERE id=?',(scan['id'],)).fetchone()['error_detail']
     conn.close()
-    assert '\n' not in stored and 'bad response' in stored and len(stored)<=200
+    assert '\n' not in stored and 'metadata checks failed' in stored and len(stored)<=200
 
 
 def test_thread_out_of_window_is_omitted_before_metadata(env,monkeypatch):
     original=sources._gws_bridge
-    def read(*args):
+    def read(*args, **kwargs):
         value=original(*args)
         if args[2]=='threads':value['messages'].append({'id':'too-old'})
         if json.loads(args[-1]).get('id')=='too-old':
@@ -563,7 +549,7 @@ def test_bound_standing_body_parser_prefers_plain_and_skips_attachment(env,monke
     import base64
     def encoded(text):return base64.urlsafe_b64encode(text.encode()).decode()
     calls=[]
-    def read(*args):
+    def read(*args, **kwargs):
         calls.append(json.loads(args[-1]))
         return {'id':'m1','threadId':'t1','payload':{'mimeType':'multipart/mixed','headers':[{'name':'Subject','value':'X'}],
                 'parts':[{'mimeType':'text/html','body':{'data':encoded('<b>duplicate</b>')}},
@@ -614,7 +600,7 @@ def test_oneoff_revoke_clears_its_audit_only(env):
 def test_revoke_during_full_body_does_not_recreate_audit(env,monkeypatch):
     import hermes_tingle_body_audit as audit
     original=sources._gws_bridge
-    def read(*args):
+    def read(*args, **kwargs):
         result=original(*args)
         if json.loads(args[-1]).get('format')=='full':
             conn=lb.connect();sid=conn.execute('SELECT id FROM scans').fetchone()[0];conn.close()
@@ -635,7 +621,7 @@ def test_body_dedupe_expiry_allows_new_claim(env):
 
 def test_time_budget_stops_without_unbounded_scan(env,monkeypatch):
     original=sources._gws_bridge
-    def read(*args):
+    def read(*args, **kwargs):
         value=original(*args)
         lb._read_budget.get()['deadline']=lb.now()-timedelta(seconds=1)
         return value
@@ -654,7 +640,7 @@ def test_malformed_body_fails_redacted(bad):
 @pytest.mark.parametrize('key,value',[('labelIds',[{}]),('payload',['bad'])])
 def test_malformed_metadata_fails_closed(env,monkeypatch,key,value):
     original=sources._gws_bridge
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         result=original(*args)
         if json.loads(args[-1]).get('format')=='metadata':result[key]=value
         return result
@@ -814,7 +800,7 @@ def test_list_entries_are_readable_not_raw_json(env):
 def test_both_body_parsers_fail_redacted_for_malformed_mime(env,monkeypatch,payload):
     with pytest.raises(sources.SourceReadError,match='Malformed'):
         lb.body_text(payload)
-    monkeypatch.setattr(sources,'_gws_bridge',lambda *a:{'id':'m1','threadId':'t1','payload':payload})
+    monkeypatch.setattr(sources,'_gws_bridge',lambda *a,**k:{'id':'m1','threadId':'t1','payload':payload})
     with pytest.raises(sources.SourceReadError,match='Malformed'):
         sources._read_bound_email('m1','owner@example.invalid')
 
@@ -828,7 +814,7 @@ def test_final_reviewed_fields_obey_ticket_exclusions(env,title,summary):
 
 def test_thread_context_reused_for_each_lead_without_provider_reread(env,monkeypatch):
     original=sources._gws_bridge
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         p=json.loads(args[-1]);v=original(*args)
         if args[3]=='list':return {'messages':[{'id':'m1'},{'id':'m2'}]}
         if p.get('id')=='m2':v['id']='m2'
@@ -846,7 +832,7 @@ def test_cross_account_unqualified_item_collision_refuses_honestly(env,monkeypat
     scan,c=run(env)
     assert 'Accepted' in plugin.handle_command(env[1],f'lookback accept {c["id"]} "Review" "summary" "-"',source=env[0])
     original=sources._gws_bridge
-    def second(*args):
+    def second(*args, **kwargs):
         if args[2]=='getProfile':return {'emailAddress':'second@example.invalid'}
         return original(*args)
     monkeypatch.setattr(sources,'_gws_bridge',second)
@@ -1006,43 +992,34 @@ def test_all_clear_reports_enabled_sources_not_off(env):
 
 def test_mixed_date_failures_continue_verified_subset(env, monkeypatch):
     original = sources._gws_bridge
-    def bridge(*args):
+    def bridge(*args, **kwargs):
+        params = json.loads(args[-1])
         if args[3] == 'list':
             return {'messages': [{'id': 'm1'}, {'id': 'm2'}]}
+        if params.get('format') == 'minimal' and params.get('id') == 'm2':
+            raise sources.SourceReadError('date unavailable (503)', kind='transient')
         return original(*args)
     monkeypatch.setattr(sources, '_gws_bridge', bridge)
-    original_helper=sources._run_json
-    def dates(argv, **kwargs):
-        if json.loads(argv[-1]).get('mode')=='metadata':
-            return original_helper(argv,**kwargs)
-        assert json.loads(argv[-1])['ids'] == ['m1', 'm2']
-        return {'dates': [{'id': 'm1', 'internalDate': env[4]}], 'calls': 3, 'unverified': 1,
-                'diagnostic': 'Gmail batch date gaps: 1/2 parts returned 503 backendError/UNAVAILABLE'}
-    monkeypatch.setattr(sources, '_run_json', dates)
     scan, candidate = run(env)
     assert candidate is not None and scan['checked'] == scan['staged'] == 1
-    assert scan['coverage'].startswith('Partial') and '503' in scan['error_detail']
-    assert not any(p.get('id') == 'm2' for _, p in env[2])
+    assert scan['coverage'].startswith('Partial') and 'date checks unverified' in scan['error_detail']
+    assert not any(p.get('format') == 'metadata' and p.get('id') == 'm2' for _, p in env[2])
 
 
 def test_helper_failure_does_not_discard_prior_chunk(env, monkeypatch):
     original = sources._gws_bridge
     ids = ['m1'] + [f'm{i}' for i in range(2, 22)]
-    def bridge(*args):
+    def bridge(*args, **kwargs):
+        params = json.loads(args[-1])
         if args[3] == 'list':
             return {'messages': [{'id': mid} for mid in ids]}
+        if params.get('format') == 'minimal' and params.get('id') in ids:
+            if params['id'] == 'm21':
+                raise sources.SourceReadError('synthetic timeout', kind='transient')
+            if params['id'] != 'm1':
+                return {'id': params['id'], 'internalDate': '1000000000000'}
         return original(*args)
     monkeypatch.setattr(sources, '_gws_bridge', bridge)
-    original_helper=sources._run_json
-    def dates(argv, **kwargs):
-        if json.loads(argv[-1]).get('mode')=='metadata':
-            return original_helper(argv,**kwargs)
-        chunk = json.loads(argv[-1])['ids']
-        if chunk == ['m21']:
-            raise sources.SourceReadError('synthetic timeout')
-        # All other IDs have dates outside the window, apart from m1.
-        return [{'id': mid, 'internalDate': env[4] if mid == 'm1' else '1000000000000'} for mid in chunk]
-    monkeypatch.setattr(sources, '_run_json', dates)
     scan, candidate = run(env)
     assert candidate is not None and scan['checked'] == 20 and scan['staged'] == 1
     assert scan['coverage'].startswith('Partial')
@@ -1051,35 +1028,32 @@ def test_helper_failure_does_not_discard_prior_chunk(env, monkeypatch):
 def test_date_retry_calls_respect_budget_and_skip_unverified_ids(env, monkeypatch):
     # Direct provider harness lets this test pin the cap without 250 fake reads.
     monkeypatch.setattr(lb, 'authorize_scan', lambda *a, **k: None)
-    token = lb._read_budget.set({'deadline': lb.now() + timedelta(seconds=120), 'calls': 248})
-    monkeypatch.setattr(sources, '_run_json', lambda *a, **k: pytest.fail('budget exhausted'))
+    token = lb._read_budget.set({'deadline': lb.now() + timedelta(seconds=120), 'calls': 250})
+    monkeypatch.setattr(sources, '_gws_bridge',
+                        lambda *a, **k: pytest.fail('no read after budget exhaustion'))
     try:
         dates, gaps = lb.provider_dates(None, 'LB-FAKE', None, None, ['m1'])
-        assert not dates and gaps and lb._read_budget.get()['calls'] == 248
+        assert not dates and gaps and lb._read_budget.get()['calls'] == 250
     finally:
         lb._read_budget.reset(token)
 
 
-def test_hundred_date_reads_mixed_503_integrates_real_helper(env, monkeypatch):
-    import gws_batch_bridge as bb
-    from test_batch_bridge import Response, _part
+def test_hundred_date_reads_mixed_503_integrates_cli_helper(env, monkeypatch):
     monkeypatch.setattr(lb, 'authorize_scan', lambda *a, **k: None)
     requests = []
-    def opener(req, **kwargs):
-        ids = re.findall(r'/messages/([^?]+)\?', req.data.decode())
-        requests.append(ids)
-        return Response(''.join(_part(mid, env[4], '200 OK' if int(mid[1:]) < 42
-                                      else '503 Service Unavailable') for mid in ids).encode())
-    def helper(argv, **kwargs):
-        data = json.loads(argv[-1])
-        return bb.batch_dates(data['userId'], data['ids'], token='synthetic', opener=opener, sleep=lambda _: None)
-    monkeypatch.setattr(sources, '_run_json', helper)
+    def bridge(*args, **kwargs):
+        params = json.loads(args[-1])
+        requests.append(params['id'])
+        if int(params['id'][1:]) >= 42:
+            raise sources.SourceReadError('transient 503', kind='transient')
+        return {'id': params['id'], 'internalDate': env[4]}
+    monkeypatch.setattr(sources, '_gws_bridge', bridge)
     token = lb._read_budget.set({'deadline': lb.now() + timedelta(seconds=120), 'calls': 2})
     try:
-        dates, gaps = lb.provider_dates(None, 'LB-FAKE', None, None, [f'm{i}' for i in range(100)])
+        dates, gaps = lb.provider_dates(None, 'LB-FAKE', None, None,
+                                        [f'm{i}' for i in range(100)])
         assert len(dates) == 42 and gaps
-        assert all(len(chunk) <= 20 for chunk in requests)
-        assert len(requests) == 11 and lb._read_budget.get()['calls'] == 13
-        assert all(int(mid[1:]) >= 42 for chunk in requests[3:5] for mid in chunk)
+        assert requests == [f'm{i}' for i in range(100)]
+        assert lb._read_budget.get()['calls'] == 102
     finally:
         lb._read_budget.reset(token)

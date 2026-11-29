@@ -209,7 +209,7 @@ def test_rejected_regrant_leaves_gap_and_grant_untouched(env, mailbox):
 def test_migration_gap_reaches_private_hook_after_second_narrowing(env, mailbox, monkeypatch):
     original = sources._gws_bridge
 
-    def empty_mailbox(*args):
+    def empty_mailbox(*args, **kwargs):
         if args[2] == 'messages' and args[3] == 'list':
             return {'messages': []}
         return original(*args)
@@ -250,7 +250,7 @@ def test_migration_gap_reaches_private_hook_after_second_narrowing(env, mailbox,
 def test_list_header_cannot_be_overridden_by_duplicate_empty_header(env, monkeypatch, order):
     stamp = env[4]; full = []
 
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         p = json.loads(args[-1])
         if args[2] == 'getProfile': return {'emailAddress': 'owner@example.invalid'}
         if args[2] == 'threads': return {'id': 't1', 'messages': [{'id': m} for m in order]}

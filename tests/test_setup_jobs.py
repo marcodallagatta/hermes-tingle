@@ -669,7 +669,7 @@ def test_old_or_new_display_name_blocks_duplicate_without_mutating_existing_id(m
     }
     before = copy.deepcopy(ctx.jobs)
     fake_cron_setup(monkeypatch, ctx)
-    def forbidden(*args):
+    def forbidden(*args, **kwargs):
         raise AssertionError("existing legacy/current job must stop before helper install")
     monkeypatch.setattr(setup_jobs, "install_scripts", forbidden)
     result = setup_jobs._activate_jobs(ctx)

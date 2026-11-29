@@ -12,7 +12,7 @@ from test_lookback import run, env
 @pytest.mark.parametrize('order',[['m1','m2'],['m2','m1']])
 def test_flagged_list_lead_body_read_through_another_lead_thread(env, monkeypatch,order):
     stamp=env[4]; calls=[]
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         p=json.loads(args[-1]); calls.append((args[2],p))
         if args[2]=='getProfile': return {'emailAddress':'owner@example.invalid'}
         if args[2]=='threads': return {'id':'t1','messages':[{'id':mid} for mid in order]}
@@ -29,5 +29,5 @@ def test_flagged_list_lead_body_read_through_another_lead_thread(env, monkeypatc
     noise=next(p for p in rows if p['message_id']=='m2')
     calls_full=[p['id'] for kind,p in calls if p.get('format')=='full']
     print('noise status:',noise['context_status'],'full bodies:',calls_full)
-    assert 'List-mail noise' in noise['context_status'] and 'm2' not in calls_full
+    assert 'list-mail' in noise['context_status'] and 'm2' not in calls_full
     assert calls_full==['m1']

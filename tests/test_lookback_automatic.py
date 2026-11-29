@@ -144,7 +144,7 @@ def test_expired_scan_and_changed_consent_block_track_all(three,monkeypatch):
 def test_scan_automatically_filters_positive_metadata_without_more_reads(env,monkeypatch):
     import hermes_tingle_sources as sources
     original=sources._gws_bridge
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         result=original(*args)
         params=json.loads(args[-1])
         if params.get('format')=='metadata':

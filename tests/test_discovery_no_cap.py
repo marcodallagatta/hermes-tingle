@@ -332,7 +332,7 @@ def test_v2_no_cap_unsafe_consent_paths_never_write(consent_env, mode):
     elif mode == 'unknown_choice': ctx.answer = 'no cap please'
     raw = path.read_bytes()
     if mode == 'stale':
-        def choose(*args):
+        def choose(*args, **kwargs):
             path.write_bytes(raw + b' ')
             return 'no-cap'
         ctx.ask_choice = choose

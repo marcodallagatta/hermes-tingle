@@ -42,7 +42,7 @@ def test_existing_basic_calendar_fetch_remains_self_only(env,monkeypatch):
     from datetime import datetime,timezone
     legacy_state(True,False)
     calls=[]
-    monkeypatch.setattr(sources,'_gws_bridge',lambda *a:calls.append(json.loads(a[-1])) or {'items':[]})
+    monkeypatch.setattr(sources,'_gws_bridge',lambda *a,**k:calls.append(json.loads(a[-1])) or {'items':[]})
     sources._read_calendar_events({'id':'c1','summary':'Synthetic'},datetime.now(timezone.utc),7)
     assert len(calls)==1 and 'attendees(self,responseStatus)' in calls[0]['fields']
     assert 'organizer' not in calls[0]['fields']
