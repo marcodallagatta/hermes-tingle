@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +16,20 @@ except ImportError:  # pragma: no cover - top-level pytest import
     from hermes_tingle_discovery_assess import evaluate
 
 def _is_review_trigger(user_message: str) -> bool:
+    # Stock Cron wraps pre-run stdout before appending the saved job prompt.
+    # Only the exact Script Output body may supply the marker, never a substring
+    # in ordinary prompt text or a Script Error/other context block.
+    blocks = re.findall(
+        r"^## Script Output\n"
+        r"The following data was collected by a pre-run script\. "
+        r"Use it as context for your analysis\.\n\n"
+        r"```\n(.*?)\n```(?=\n|$)",
+        user_message, flags=re.MULTILINE | re.DOTALL,
+    )
+    if blocks:
+        if len(blocks) != 1:
+            return False
+        user_message = blocks[0]
     try:
         payload = json.loads(user_message)
     except (json.JSONDecodeError, TypeError):

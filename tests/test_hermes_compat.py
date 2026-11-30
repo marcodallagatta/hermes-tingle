@@ -426,11 +426,19 @@ try:
         raise AssertionError("synthetic Cron compatibility test must not make HTTP requests")
     httpx.Client.send = block_network
     httpx.AsyncClient.send = block_network
+    from cron.scheduler_prompt import _build_job_prompt
+    from setup_jobs import job_specs
+    from pathlib import Path
+    job = job_specs(Path(os.environ["HERMES_HOME"]))[0]
+    job.update(id="synthetic-cron-hook", schedule={"kind": "cron"})
+    marker = json.dumps({"wakeAgent": True, "tingle_source_review": True})
+    prompt = _build_job_prompt(job, prerun_script=(True, marker))
+    assert "## Script Output" in prompt and job["prompt"] in prompt, prompt
     hook_count_before = len(observed_hooks)
     cron_result = scheduler._run_agent_with_watchdog(
         agent,
-        json.dumps({"wakeAgent": True, "tingle_source_review": True}),
-        {"id": "synthetic-cron-hook", "schedule": {"kind": "cron"}},
+        prompt,
+        job,
         "synthetic-cron-hook", "synthetic-cron-hook", "synthetic-cron-hook", None,
     )
     assert cron_result is not None
