@@ -5,7 +5,7 @@
 - The private source-review hook now recognizes the exact marker JSON inside stock Hermes' fenced `Script Output` block, while retaining bare-marker compatibility and the Cron-only gate. A marker mentioned in ordinary prompt text, errors or unrelated context does not trigger collection.
 - The real-runtime regression builds the default Tingle job through `cron.scheduler_prompt._build_job_prompt(job, prerun_script=(True, marker))` before exercising the Cron watchdog, private evaluation/staging and sanitized shared request in both isolation modes.
 - This fix changes plugin code only; it does not edit existing jobs, helpers, source grants or destinations.
-- Local verification: standalone **2,721 passed / 32 skipped**; required-runtime suite **2,756 passed / 5 skipped** on Hermes `a428f5344f777ccafe389c79d5b09384abef1437`. The five runtime skips cover the removed Drive source. Both real Cron isolation cases passed; no live source/model run or cloud CI is claimed.
+- Local verification: standalone **2,723 passed / 32 skipped**; required-runtime suite **2,758 passed / 5 skipped** on Hermes `a428f5344f777ccafe389c79d5b09384abef1437`. The five runtime skips cover the removed Drive source. Both real Cron isolation cases passed; no live source/model run or cloud CI is claimed.
 
 ## 0.9.21 - credential-safe Gmail reads and per-profile history
 

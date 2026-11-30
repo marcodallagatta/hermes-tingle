@@ -17,15 +17,31 @@ except ImportError:  # pragma: no cover - top-level pytest import
 
 def _is_review_trigger(user_message: str) -> bool:
     # Stock Cron wraps pre-run stdout before appending the saved job prompt.
-    # Only the exact Script Output body may supply the marker, never a substring
-    # in ordinary prompt text or a Script Error/other context block.
-    blocks = re.findall(
-        r"^## Script Output\n"
-        r"The following data was collected by a pre-run script\. "
-        r"Use it as context for your analysis\.\n\n"
-        r"```\n(.*?)\n```(?=\n|$)",
-        user_message, flags=re.MULTILINE | re.DOTALL,
-    )
+    # Inspect top-level fences only: a wrapper quoted inside an error/upstream
+    # block is data, not a successful pre-run result.
+    header = [
+        "## Script Output",
+        "The following data was collected by a pre-run script. "
+        "Use it as context for your analysis.",
+        "",
+    ]
+    lines = user_message.splitlines()
+    blocks = []
+    fence = ""
+    body_start = None
+    for index, line in enumerate(lines):
+        if fence:
+            if re.fullmatch(re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*", line):
+                if body_start is not None:
+                    blocks.append("\n".join(lines[body_start:index]))
+                fence = ""
+                body_start = None
+            continue
+        opening = re.fullmatch(r"(`{3,}|~{3,})(.*)", line)
+        if opening:
+            fence = opening.group(1)
+            if line == "```" and index >= 3 and lines[index - 3:index] == header:
+                body_start = index + 1
     if blocks:
         if len(blocks) != 1:
             return False
