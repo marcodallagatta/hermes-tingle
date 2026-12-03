@@ -27,7 +27,7 @@ _RELATIVE_RE = re.compile(r"^(\d{1,3})(m|h|d|w)$", re.IGNORECASE)
 # child still serving old code must keep reporting its old version, so the
 # owner can see from chat whether a restart is still needed. Bump it together
 # with plugin.yaml on every meaningful batch (a test guards the match).
-VERSION = "0.9.19"
+VERSION = "0.9.22"
 
 
 def _json(payload: dict[str, Any]) -> str:
@@ -729,7 +729,9 @@ def integrate(ctx: Any) -> dict[str, Any]:
       missing, chat history stays unwired and reports no capability; other
       import and reader failures are surfaced;
     - source discovery: a post_gateway_admission observer at the admitted,
-      post-auth lifecycle point that never alters dispatch.
+      post-auth lifecycle point that never alters dispatch;
+    - scheduled source review: a content-free Cron trigger handled by a private
+      pre_llm_call collector/evaluator before sanitized context reaches the reviewer.
     Returns a report of the available runtime interfaces."""
     try:
         from . import hermes_tingle_wiring as wiring
@@ -739,8 +741,20 @@ def integrate(ctx: Any) -> dict[str, Any]:
     register_hook = getattr(ctx, "register_hook", None)
     if callable(register_hook):
         register_hook("post_gateway_admission", wiring.observe_admitted_inbound)
+
+        try:
+            from .hermes_tingle_plugin_input import handle_private_source_review
+        except ImportError:  # pragma: no cover - top-level pytest import
+            from hermes_tingle_plugin_input import handle_private_source_review
+
+        def _private_source_review_hook(**kwargs: Any):
+            return handle_private_source_review(ctx, **kwargs)
+
+        register_hook("pre_llm_call", _private_source_review_hook)
+        report["private_discovery_hook"] = True
         report["inbound_hook"] = True
     else:
+        report["private_discovery_hook"] = False
         report["inbound_hook"] = False
     return report
 

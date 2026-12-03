@@ -88,7 +88,7 @@ def test_cancelled_assessment_never_becomes_retryable_model_failure():
 def test_calendar_repeated_empty_page_terminates_incomplete(monkeypatch):
     monkeypatch.setattr(sources,'_read_calendars',lambda:[{'id':'synthetic','summary':'Synthetic'}])
     calls=[]
-    monkeypatch.setattr(sources,'_gws_bridge',lambda *a:calls.append(a) or {'items':[],'nextPageToken':'same'})
+    monkeypatch.setattr(sources,'_gws_bridge',lambda *a,**k:calls.append(a) or {'items':[],'nextPageToken':'same'})
     result=sources.check_calendar_availability('2027-01-04',['10:00'],now=datetime(2027,1,1,tzinfo=timezone.utc))
     assert len(calls)==2 and not result['coverage_complete']
     assert result['free_windows']==[] and result['candidate_results'][0]['available'] is None
@@ -96,7 +96,7 @@ def test_calendar_repeated_empty_page_terminates_incomplete(monkeypatch):
 
 def test_calendar_unknown_all_day_never_advertises_free_windows(monkeypatch):
     monkeypatch.setattr(sources,'_read_calendars',lambda:[{'id':'synthetic','summary':'Synthetic'}])
-    monkeypatch.setattr(sources,'_gws_bridge',lambda *a:{'items':[{'id':'x','summary':'Synthetic marker','start':{'date':'2027-01-04'},'end':{'date':'2027-01-05'}}]})
+    monkeypatch.setattr(sources,'_gws_bridge',lambda *a,**k:{'items':[{'id':'x','summary':'Synthetic marker','start':{'date':'2027-01-04'},'end':{'date':'2027-01-05'}}]})
     result=sources.check_calendar_availability('2027-01-04',['10:00'],now=datetime(2027,1,1,tzinfo=timezone.utc))
     assert not result['coverage_complete'] and result['all_day_uncertain']
     assert result['free_windows']==[] and result['candidate_results'][0]['available'] is None
@@ -115,7 +115,7 @@ def test_101st_active_item_makes_chat_term_coverage_incomplete(monkeypatch):
 def test_calendar_switch_under_same_grant_refused_before_events(monkeypatch):
     monkeypatch.setattr(sources,'calendar_account_identity',lambda:'d'*64)
     calls=[]
-    monkeypatch.setattr(sources,'_gws_bridge',lambda *a:calls.append(a) or {})
+    monkeypatch.setattr(sources,'_gws_bridge',lambda *a,**k:calls.append(a) or {})
     with pytest.raises(sources.SourceReadError,match='account changed'):sources._read_calendars()
     assert not calls
 

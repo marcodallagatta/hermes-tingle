@@ -36,30 +36,26 @@ def test_reviewed_drive_page_hides_bound_at_actual_helper(monkeypatch, capsys):
     second = sources.collect_snapshot()
     assert second['document_review']['incomplete_reasons'] == ['bounded']
     assert not second['document_review']['matches'] and not second['errors']
-    assert source_snapshot.main() == 0
-    output = capsys.readouterr()
-    print('bounded metadata:', second['document_review']['incomplete_reasons'])
-    print('actual helper stdout:', output.out.strip())
-    assert output.out.strip() == '{"wakeAgent": false}'
+    assert source_snapshot.build_agent_input(second) == '{"wakeAgent": false}'
 
 
-def test_consented_chat_reader_failure_hides_incomplete_coverage(monkeypatch, capsys):
+def test_consented_chat_reader_failure_reports_incomplete_coverage_without_details(monkeypatch):
     isolate_sources()
     store.enable_source('chat', lookback_days=7, enabled_by='synthetic')
     store.grant_chat_consent('telegram:42', lookback_days=7, granted_by='synthetic')
     store.add_item(title='Synthetic gym contract', next_check_at=datetime.now(timezone.utc)+timedelta(days=2))
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError('synthetic failure')
     sources.set_chat_history_interfaces(fail, lambda *a, limit=None: [])
     try:
         snapshot = sources.collect_snapshot()
         assert snapshot['chat_review']['incomplete_reasons'] == ['read_error']
         assert any('coverage is incomplete' in e for e in snapshot['errors'])
-        assert source_snapshot.main() == 0
-        output = capsys.readouterr()
-        print('chat metadata:', snapshot['chat_review']['incomplete_reasons'])
-        print('actual helper stdout:', output.out.strip())
-        assert output.out.strip() == '{"wakeAgent": false}'
+        shared = json.loads(source_snapshot.build_agent_input(snapshot))
+        reviewed = shared["source_snapshot"]
+        assert reviewed["chat_review"]["incomplete_reasons"] == ["read_error"]
+        assert any('coverage is incomplete' in error for error in reviewed["errors"])
+        assert 'synthetic failure' not in json.dumps(shared)
     finally:
         sources.set_chat_history_interfaces(None, None)
 

@@ -25,7 +25,7 @@ def mailbox(monkeypatch):
     store.disable_source('calendar')
     current=['a@example.invalid'];calls=[]
     stamp=str(int(datetime.now(timezone.utc).timestamp()*1000))
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         p=json.loads(args[-1]);calls.append((current[0],args[2],p))
         if args[2]=='getProfile':return {'emailAddress':current[0],'historyId':'100'}
         # Gmail account requests are pinned, not allowed to drift with me.
@@ -162,7 +162,7 @@ def test_exact_snapshot_revision_success_and_schema_prompt():
 
 
 @pytest.mark.skip(reason="pinned repeated-error suppression via the removed Drive collector; rewrite against the email/chat error path is pending")
-def test_coverage_helper_first_repeat_daily_recovery_disabled(monkeypatch,capsys):
+def test_coverage_helper_first_repeat_daily_recovery_disabled(monkeypatch):
     store.disable_source('calendar');store.enable_source('email',enabled_by='synthetic')
     clock=[datetime.now(timezone.utc)];broken=[True]
     def bridge(*a):
@@ -170,10 +170,20 @@ def test_coverage_helper_first_repeat_daily_recovery_disabled(monkeypatch,capsys
             raise sources.SourceReadError('synthetic provider failure')
         return {'messages':[]}
     monkeypatch.setattr(sources,'_gws_bridge',bridge)
-    original=sources.collect_snapshot;monkeypatch.setattr(sources,'collect_snapshot',lambda:original(now=clock[0]))
+    original=sources.collect_snapshot
+    def collect_snapshot(**kwargs):
+        kwargs['now'] = clock[0]
+        return original(**kwargs)
+    monkeypatch.setattr(sources,'collect_snapshot',collect_snapshot)
+    from types import SimpleNamespace
+    import hermes_tingle_plugin_input as private_input
     def helper():
-        assert source_snapshot.main()==0
-        return json.loads(capsys.readouterr().out)
+        result = private_input.handle_private_source_review(
+            SimpleNamespace(llm=None), platform="cron",
+            user_message=source_snapshot.build_review_trigger(),
+        )
+        assert result is not None
+        return json.loads(result['context'])
     first=helper();assert first['source_snapshot']['errors']
     assert helper()=={'wakeAgent':False}
     clock[0]+=timedelta(days=1);assert helper()['source_snapshot']['errors']

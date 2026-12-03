@@ -287,12 +287,11 @@ def wire_from_runtime(ctx: Any = None) -> dict[str, bool]:
     try:
         from hermes_constants import get_hermes_home
         from persistence.conversation.messages import TranscriptRead
-        home = Path(get_hermes_home())
     except Exception:
         raise RuntimeError("Hermes retained chat history reader contract is unavailable") from None
 
     def reader_factory() -> ContextManager[Any]:
-        return cast(ContextManager[Any], open_persistence_reader(home))
+        return cast(ContextManager[Any], open_persistence_reader(Path(get_hermes_home())))
 
     wire_chat_history_from_persistence(reader_factory, TranscriptRead)
     return {"chat_history": True}

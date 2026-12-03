@@ -80,6 +80,7 @@ def test_owner_debug_spend_works_without_enabling_verbose_debug(discovery_env):
     text = plugin.handle_command(None, 'debug spend', source=discovery_env)
     assert 'Discovery evaluator spend' in text and 'EUR 5.000000' in text
     assert 'Remaining reserved budget' in text and 'UTC' in text
+    assert 'not a hard provider-bill cap; retries/fallbacks may exceed it' in text
     assert 'not invoices' in text
 
 
@@ -137,8 +138,6 @@ def test_daily_and_monthly_rollover_use_utc_and_debug_purge_cannot_reset_cap(eva
 
 
 def test_real_default_adapter_flows_usage_only_into_private_accounting(evaluation_env, monkeypatch, capsys):
-    import io
-    import http.client
     from test_discovery_runtime_transport import install_core
     _, _, path = evaluation_env
     settings = json.loads(path.read_text())
@@ -151,23 +150,17 @@ def test_real_default_adapter_flows_usage_only_into_private_accounting(evaluatio
     route = assess.resolve_profile_default()
     monkeypatch.setattr(assess, '_pricing', lambda route:
         assess.PricingBound('synthetic-only', 1, 2, 'synthetic-stable'))
-    monkeypatch.setattr(assess, '_runtime_credentials', lambda default: 'synthetic-key')
     requests = []
-    class Connection:
-        def __init__(self, *a, **kw): self.sock = SimpleNamespace(settimeout=lambda t: None)
-        def connect(self): pass
-        def close(self): pass
-        def request(self, method, endpoint, body, headers): requests.append(json.loads(body))
-        def getresponse(self):
-            entries = json.loads(requests[-1]['messages'][1]['content'])['excerpts']
+    class HostLlm:
+        def complete_structured(self, **kwargs):
+            requests.append(kwargs)
+            entries = json.loads(kwargs['input'][0]['text'])['excerpts']
             content = json.dumps({'results': [dict(id=e['id'], decision='drop', label=None, evidence=None) for e in entries]})
-            raw = json.dumps({'usage': {'prompt_tokens': 100, 'completion_tokens': 20},
-                              'choices': [{'finish_reason': 'stop', 'message': {'content': content}}]}).encode()
-            return SimpleNamespace(status=200, read1=io.BytesIO(raw).read)
-    monkeypatch.setattr(http.client, 'HTTPSConnection', Connection)
+            return SimpleNamespace(text=content, usage=SimpleNamespace(input_tokens=100, output_tokens=20))
+    llm = HostLlm()
     snapshot = snapshot_for(['I will send the signed form'])
-    assess.evaluate(snapshot)
-    assert discovery.stage_local_candidates(snapshot) == 0
+    assess.evaluate(snapshot, llm=llm)
+    assert discovery.stage_local_candidates(snapshot, llm=llm) == 0
     assert snapshot['chat_review']['discovery']['evaluation_status'] == 'complete'
     summary = assess.spend_summary()
     assert len(requests) == 1 and summary['estimated_microeur'] == 140 and summary['uncertain_calls'] == 0

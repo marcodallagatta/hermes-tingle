@@ -162,7 +162,7 @@ def test_minimal_post_consent_probes(monkeypatch, kind):
     use_real_identity(monkeypatch)
     monkeypatch.setattr(sources, "source_capabilities", lambda: set(store.SOURCE_KINDS))
     calls = []
-    def read(*args):
+    def read(*args, **kwargs):
         calls.append(args)
         return {"emailAddress":"owner@example.invalid", "id":"owner@example.invalid", "historyId": "123", "items": [], "files": []}
     monkeypatch.setattr(sources, "_gws_bridge", read)
@@ -239,7 +239,7 @@ def test_local_activation_adapter_calls_only_cron(monkeypatch):
 def test_failed_probe_malformed_responses_redacted(monkeypatch):
     use_real_identity(monkeypatch)
     monkeypatch.setattr(sources, "source_capabilities", lambda: set(store.SOURCE_KINDS))
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"error": "sensitive provider details"})
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"error": "sensitive provider details"})
     for kind in ("email", "calendar"):
         with pytest.raises(sources.SourceReadError, match="[Nn]o grant changed") as exc:
             sources.probe_source(kind)

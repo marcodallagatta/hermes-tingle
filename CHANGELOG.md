@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.22 - recognize stock Cron source-review prompts
+
+- The private source-review hook now recognizes the exact marker JSON inside stock Hermes' fenced `Script Output` block, while retaining bare-marker compatibility and the Cron-only gate. A marker mentioned in ordinary prompt text, errors or unrelated context does not trigger collection.
+- The real-runtime regression builds the default Tingle job through `cron.scheduler_prompt._build_job_prompt(job, prerun_script=(True, marker))` before exercising the Cron watchdog, private evaluation/staging and sanitized shared request in both isolation modes.
+- This fix changes plugin code only; it does not edit existing jobs, helpers, source grants or destinations.
+- Local verification: standalone **2,723 passed / 32 skipped**; required-runtime suite **2,758 passed / 5 skipped** on Hermes `a428f5344f777ccafe389c79d5b09384abef1437`. The five runtime skips cover the removed Drive source. Both real Cron isolation cases passed; no live source/model run or cloud CI is claimed.
+
+## 0.9.21 - credential-safe Gmail reads and per-profile history
+
+- Gmail metadata and date checks now go through the google-workspace CLI helper one message at a time; the plugin no longer reads the Workspace bearer token or sends its own multipart batch request. Per-ID authority checks, bounded fields, typed error results and read budgets are preserved; request volume is higher because each message is a separate CLI call.
+- Retained chat-history readers resolve the Hermes home at each read instead of once at registration, so a gateway serving multiple profiles cannot open the launch profile's history for another owner.
+- Per-message CLI reads receive the remaining scan timeout; a regression that let one read overrun the deadline was fixed with a regression test.
+- Local verification: standalone suite **2,703 passed, 32 skipped, 243 warnings**; privacy gate, compile checks and `git diff --check` passed. No live source read, install, service restart or publication was performed.
+
+## 0.9.20 - private scheduled chat-cue evaluation
+
+- Existing scheduled source reviews now wake with a content-free marker. Tingle collects and evaluates eligible chat excerpts inside its private pre-LLM hook, stages only validated minimized candidates locally, and gives the shared review only sanitized ordinary source-review context. Raw excerpts and evaluator output are not put in Cron input or shared context.
+- Private evaluation uses Hermes' configured LLM facade. The owner-approved no-cap v2 choice accepts the configured fallback chain and retries, with uncapped provider spend; the €5 reservation choice is not a hard total-spend guarantee when host retries/fallbacks apply. Spend reports identify initial-route estimates and warn that retries/fallbacks may add charges not represented in Tingle's estimate or reservation. An initially unconfigured or unsupported evaluator leaves local cue discovery available, while a failed attempted evaluation stages no candidate. The installed helper/job was not changed as part of this candidate.
+- Local verification: required Hermes-runtime suite **2,779 passed, 5 skipped, 244 warnings** at core `caafe5389ae585ef77387a962aee05b1bcf17029`; the Cron watchdog-to-hook compatibility cases passed in both `host` and `in_process` isolation; privacy gate, compile checks and `git diff --check` passed. No live source/model run, install, service restart, commit or publication was performed.
+
 ## 0.9.19 - reliable retained chat-history wiring
 
 - Newer Hermes runtimes read retained chat history through the read-only persistence reader and apply message limits in the repository query. Older runtimes use the legacy `SessionDB` adapter only when the persistence-reader module is absent. If `hermes_state` is absent in the plugin runtime, or its import fails specifically because `hermes_constants.mkdir_under_hermes_home` is unavailable, chat history remains unavailable while the rest of Tingle registers; unrelated import failures are surfaced, and the collector reports `no_history_interface`.

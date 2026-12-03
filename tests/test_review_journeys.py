@@ -11,7 +11,7 @@ SUBJECTS = {'m1': 'Synthetic budget review', 'm2': 'Synthetic newsletter', 'm3':
 @pytest.fixture
 def three(env, monkeypatch):
     stamp = env[4]
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         params = json.loads(args[-1])
         if args[2] == 'getProfile': return {'emailAddress': 'owner@example.invalid'}
         if args[2] == 'threads':

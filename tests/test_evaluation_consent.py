@@ -62,11 +62,13 @@ def test_enable_discloses_then_saves_exact_valid_consent_only(consent_env):
     raw = path.read_bytes()
     def enable(question, choices):
         assert path.read_bytes() == raw
-        for text in ('OFF', 'bounded', 'private chats', 'default AI model', 'no tools',
-                     'provider may see', 'route and its pricing', '1.5 EUR/USD',
-                     'local text checks', 'no filter request', '€5', 'UTC month',
-                     'exceed €5', 'estimate', 'not your provider bill', 'sizes are limited',
-                     'does not retry or switch providers', 'does not grant chat access',
+        for text in ('OFF', 'bounded', 'private chats', 'configured default AI route', 'no tools',
+                     'Hermes may retry', 'configured fallback providers',
+                     'any provider receiving an attempt may see the excerpt',
+                     'initial route and its pricing', 'not constrain or individually verify Hermes fallback routes',
+                     '1.5 EUR/USD', 'local text checks', 'no filter request', '€5', 'monthly Tingle reservation limit',
+                     'total provider charges exceed €5', 'estimate', 'not your provider bill', 'sizes are limited',
+                     'does not use local cues as fallback', 'does not grant chat access',
                      'if chat is off', 'cannot recall'):
             assert text in question
         assert {c['value'] for c in choices} == {'enable', 'no-cap', 'cancel'}
@@ -186,7 +188,7 @@ def test_enable_uses_shared_writer_with_exact_snapshot_and_no_lock_during_choice
         assert expected == raw and home == path.parent
         writes.append(updated)
         return real_writer(home, updated, expected)
-    def choose(*args):
+    def choose(*args, **kwargs):
         assert path.parent not in getattr(resources._local, 'held', {})
         return 'enable'
     monkeypatch.setattr(policy, 'write_policy', checked)
@@ -204,7 +206,7 @@ def test_enable_revalidates_after_preview_before_writing(consent_env, monkeypatc
     other.mkdir()
     other_policy = other / path.name
     other_policy.write_bytes(raw)
-    def choose(*args):
+    def choose(*args, **kwargs):
         if change == 'policy': path.write_bytes(raw + b' ')
         elif change == 'owner': path.write_text(json.dumps({**before, 'owner_principals': ['telegram:99']}))
         elif change == 'profile': monkeypatch.setattr(hermes_constants, 'get_hermes_home', lambda: other)
@@ -283,7 +285,7 @@ def test_missing_raising_or_unexpected_chooser_never_writes(consent_env):
     raw = path.read_bytes()
     ctx.ask_choice = None
     assert 'unavailable' in ctx.command('evaluation enable', source=source)
-    def fail(*args): raise RuntimeError('synthetic private exception')
+    def fail(*args, **kwargs): raise RuntimeError('synthetic private exception')
     ctx.ask_choice = fail
     out = ctx.command('evaluation enable', source=source)
     assert 'unavailable' in out and 'synthetic private' not in out

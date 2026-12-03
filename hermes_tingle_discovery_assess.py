@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_CEILING, localcontext
 import re
+import time
 from functools import partial
 from urllib.parse import urlsplit
 from typing import Callable
@@ -73,13 +74,14 @@ SCHEMA = {'type': 'object', 'additionalProperties': False, 'required': ['results
 class VerifiedRoute:
     """Reviewed adapter contract, NOT a user-configurable URL/client.
 
-    send accepts exact serialized request bytes; one tool-free request, pinned
-    model, zero retries/fallback/redirects, timeout and response cap enforced in
-    transport. Verified tokenizer+framing must fit MAX_INPUT_TOKENS for any
-    MAX_REQUEST_BYTES envelope. All billable output (including reasoning) is
-    bounded by MAX_OUTPUT_TOKENS. EUR/token estimates are rounded UP using the
-    owner-approved FX/tax margin, not an invoice-exact or universal tax bound.
-    Only supported direct wire/model contracts may enter the runtime adapter.
+    The adapter accepts exact serialized request bytes, uses no tools, and bounds
+    Tingle's request/response envelopes. It checks the profile's initial route
+    and pricing; Hermes may retry or use configured fallback providers, which
+    Tingle does not individually pin or price. Therefore the reservation and
+    usage estimate are not a hard limit on total provider charges. EUR/token
+    estimates are rounded UP using the owner-approved FX/tax margin, not an
+    invoice-exact or universal tax bound. Only supported initial wire/model
+    contracts may enter the runtime adapter.
     """
     route: str
     model: str
@@ -102,7 +104,13 @@ class DefaultRoute:
     model: str
     base_url: str
     api_mode: str = 'chat_completions'
-    api_key: str = field(default='', repr=False, compare=False, hash=False)
+
+
+@dataclass(frozen=True)
+class TransportResult:
+    content: str
+    input_tokens: int | None
+    output_tokens: int | None
 
 
 @dataclass(frozen=True)
@@ -144,19 +152,19 @@ def resolve_profile_default():
         model, default_provider = split_model_config_default(model)
         provider = provider or default_provider
     base = model_config.get('base_url') or ''
-    key = ''
     startup = resolve_startup_model_route(model, current_provider=provider,
         user_providers=config.get('providers'), custom_providers=config.get('custom_providers'),
         alias_config=config)
     if startup:
         model, provider = startup.model, startup.provider or provider
-        base, key = startup.base_url or base, getattr(startup, 'api_key', '')
+        base = startup.base_url or base
     if not provider or provider == 'auto':
         from hermes_cli.auth import resolve_provider
         provider = resolve_provider(provider or 'auto')
     if not model:
-        # Same noninteractive default as gateway/run_turn_prepare.py; never the
-        # auxiliary fast-model picker and never resolve_runtime_with_fallback.
+        # Same noninteractive initial default as gateway/run_turn_prepare.py;
+        # never the auxiliary fast-model picker. The later host LLM call may
+        # still apply Hermes' configured retries/fallbacks.
         model = get_default_model_for_provider(provider)
     if not base:
         from hermes_cli.providers import get_provider
@@ -187,7 +195,7 @@ def resolve_profile_default():
     if not api_mode:
         from hermes_cli.providers import determine_api_mode
         api_mode = determine_api_mode(provider, base, model)
-    return DefaultRoute(provider, model, base.rstrip('/'), api_mode or '', key)
+    return DefaultRoute(provider, model, base.rstrip('/'), api_mode or '')
 
 
 def _nous_catalog():
@@ -385,7 +393,7 @@ def _pricing(default):
                                           if k != 'fetched_at'})[:16]
         if input_rate == output_rate == 0 and default.model.endswith(':free'):
             try:
-                comparison = _pricing(replace(default, model=default.model[:-5], api_key=''))
+                comparison = _pricing(replace(default, model=default.model[:-5]))
             except Exception:
                 pass  # Optional comparison can NEVER authorize or price the call.
     candidate = PricingBound(revision, input_rate, output_rate,
@@ -402,7 +410,9 @@ def _pricing(default):
     return bound
 
 
-def runtime_default_route():
+def runtime_default_route(llm=None):
+    if llm is None:
+        raise ValueError('Private evaluation disabled')
     default = resolve_profile_default()
     bound = _pricing(default)
     import hermes_constants
@@ -411,194 +421,65 @@ def runtime_default_route():
         'api_mode': default.api_mode, 'pricing': asdict(bound)})
     return VerifiedRoute('runtime-default', default.model, bound.revision,
         bound.input_microeur_per_token, bound.output_microeur_per_token,
-        partial(_send_runtime, default, expected_pricing=bound), identity, default.provider, bound.comparison)
+        partial(_send_plugin_llm, llm, default, expected_pricing=bound), identity, default.provider, bound.comparison)
 
 
-def _runtime_credentials(default):
-    """Resolve only this pinned default's credential; never walk main fallbacks."""
-    from hermes_cli.config import load_config_readonly
-    from hermes_cli.runtime_provider import frozen_runtime_config, resolve_runtime_provider
-    if resolve_profile_default() != default:
-        raise ValueError('Private transport unavailable')
-    with frozen_runtime_config(load_config_readonly()):
-        runtime = resolve_runtime_provider(requested=default.provider, target_model=default.model,
-            explicit_base_url=default.base_url, explicit_api_key=default.api_key or None)
-    # Reject implicit resolver rerouting or a Responses/OAuth/subprocess shim.
-    # Both the actual and requested provider must match the admitted route; a
-    # named override can keep requested_provider while changing provider/base.
-    if (runtime.get('base_url', '').rstrip('/') != default.base_url or
-            runtime.get('api_mode') != default.api_mode or
-            runtime.get('provider') != default.provider or
-            runtime.get('requested_provider') != default.provider or
-            not isinstance(runtime.get('api_key'), str) or not runtime['api_key']):
-        raise ValueError('Private transport unavailable')
-    return runtime['api_key']
-
-
-@dataclass(frozen=True)
-class TransportResult:
-    content: str = field(repr=False)
-    input_tokens: int | None = None
-    output_tokens: int | None = None
-
-
-def _send_runtime(default, request, *, timeout_seconds, max_response_bytes, before_dispatch=None, expected_pricing=None):
-    """One raw HTTPS POST, no SDK, relay, redirects, retries or recovery path.
-
-    Evidence: Hermes core ae2a81ccc00e9b7c06301523e5bb09608397149c,
-    agent/auxiliary_client.py: call_llm's signature
-    has NO per-call retry/fallback switch; _call_llm_impl loops over
-    _transient_retry_count() (default 2), then drives _start_recovery_ladder()
-    with retry_same_provider and fallback steps. resolve_provider_client also
-    discovers alternate providers. Even max_retries=0 on an SDK would not
-    bypass those core layers. We use core ONLY for default/auth resolution
-    (resolve_runtime_provider, NOT resolve_runtime_with_fallback), validate its
-    exact endpoint/mode/identity, then http.client.HTTPSConnection directly.
-    http.client sends one request and exposes 3xx/429/5xx; no resend exists here.
-    No request/response enters Hermes LLM hooks, telemetry or SDK debug logging.
-    """
-    import contextvars
-    import http.client
-    import queue
-    import socket
-    import threading
-    import time
+def _send_plugin_llm(llm, default, request, *, timeout_seconds, max_response_bytes,
+                     before_dispatch=None, expected_pricing=None):
+    """Use Hermes' credential-owning facade; never resolve or pass provider keys here."""
     if (not isinstance(request, bytes) or len(request) > MAX_REQUEST_BYTES or
             not 0 < timeout_seconds <= TIMEOUT_SECONDS or
             not 0 < max_response_bytes <= MAX_RESPONSE_BYTES):
         raise ValueError('Private transport unavailable')
-    payload = json.loads(request)
-    if (payload['model'] != default.model or payload['tools'] != [] or
-            payload['max_input_tokens'] != MAX_INPUT_TOKENS or
-            payload['max_output_tokens'] != MAX_OUTPUT_TOKENS):
-        raise ValueError('Private transport unavailable')
-    wire = {'model': default.model, 'messages': [
-        {'role': 'system', 'content': payload['instructions']},
-        {'role': 'user', 'content': json.dumps(payload['input'], ensure_ascii=False, separators=(',', ':'))}],
-        'tools': [], 'tool_choice': 'none', 'n': 1, 'stream': False, 'store': False,
-        'service_tier': 'default',
-        'max_completion_tokens': MAX_OUTPUT_TOKENS,
-        'response_format': {'type': 'json_schema', 'json_schema': {
-            'name': 'discovery', 'strict': True, 'schema': payload['response_schema']}}}
-    if default.provider == 'nous':
-        wire['max_tokens'] = wire.pop('max_completion_tokens')
-        del wire['store'], wire['service_tier']
-    body = json.dumps(wire, ensure_ascii=False, separators=(',', ':')).encode()
-    # For a registered byte-tokenizer contract, one token per UTF-8 byte is an
-    # upper bound. Reserve framing/schema headroom; unknown tokenizers cannot
-    # enter the supported model sets. Never use a characters/4 estimate.
-    if len(body) + 1024 > MAX_INPUT_TOKENS:
-        raise ValueError('Private transport unavailable')
     deadline = time.monotonic() + timeout_seconds
-    pinned_pricing = expected_pricing
-    stopped = threading.Event()
-    result = queue.Queue(maxsize=1)
-    connections, sockets = [], []
-
-    def close(connection):
-        try:
-            connection.close()
-        except Exception:
-            pass  # Cleanup must not print a raw thread exception.
-
-    def remaining():
-        value = deadline - time.monotonic()
-        if stopped.is_set() or value <= 0:
-            raise TimeoutError()
-        return value
-
-    def run():
-        nonlocal pinned_pricing
-        connection = None
-        try:
-            current_pricing = _pricing(default)
-            if pinned_pricing is None:
-                pinned_pricing = current_pricing
-            elif current_pricing != pinned_pricing:
-                raise ValueError()
-            remaining()
-            key = _runtime_credentials(default)
-            remaining()
-            url = urlsplit(default.base_url)
-            connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=remaining())
-            connections.append(connection)
-            connection.connect()
-            connection.auto_open = 0  # Never reconnect implicitly after a concurrent timeout-close.
-            # DNS/auth may outlive a deadline on some platforms. A late worker
-            # MUST NOT dispatch after its caller timed out (no background retry).
-            remaining()
-            if _pricing(default) != pinned_pricing:
-                raise ValueError('Private transport unavailable')
-            remaining()
-            if before_dispatch:
-                # Last authority check follows ALL auth/TLS/pricing I/O. This
-                # callback is cache-only: no network may reopen a revoke race.
-                before_dispatch()
-            sock = connection.sock  # getresponse() may detach it for Connection: close.
-            sockets.append(sock)
-            sock.settimeout(remaining())
-            connection.request('POST', url.path.rstrip('/') + '/chat/completions', body,
-                {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
-                 'Accept': 'application/json', 'Accept-Encoding': 'identity', 'Connection': 'close'})
-            response = connection.getresponse()
-            if response.status != 200:
-                raise ValueError()
-            chunks, size = [], 0
-            while True:
-                remaining()
-                chunk = response.read1(min(4096, max_response_bytes + 1 - size))
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > max_response_bytes:
-                    raise ValueError()
-                chunks.append(chunk)
-            parsed = json.loads(b''.join(chunks), object_pairs_hook=_unique_object)
-            choices = parsed['choices']
-            if len(choices) != 1 or choices[0]['finish_reason'] != 'stop':
-                raise ValueError()
-            message = choices[0]['message']
-            if message.get('tool_calls') or message.get('function_call') or message.get('refusal'):
-                raise ValueError()
-            content = message['content']
-            if not isinstance(content, str):
-                raise ValueError()
-            usage = parsed.get('usage')
-            usage = usage if isinstance(usage, dict) else {}
-            remaining()
-            result.put_nowait(TransportResult(content, usage.get('prompt_tokens'), usage.get('completion_tokens')))
-        except Exception:
-            # Neither exception strings/tracebacks nor provider responses escape.
-            result.put_nowait(None)
-        finally:
-            if connection:
-                close(connection)
-
-    context = contextvars.copy_context()  # Hermes multiplexes profile identity via ContextVars.
-    worker = threading.Thread(target=lambda: context.run(run), daemon=True, name='tingle-private-request')
-    worker.start()
     try:
-        response = result.get(timeout=max(0, deadline - time.monotonic()))
-        if response is None:
-            raise ValueError('Private transport unavailable')
-        return response
-    except queue.Empty:
+        payload = json.loads(request, object_pairs_hook=_unique_object)
+        if (not isinstance(payload, dict) or set(payload) != {
+                'model', 'tools', 'max_input_tokens', 'max_output_tokens',
+                'instructions', 'response_schema', 'input'} or
+                payload['model'] != default.model or payload['tools'] != [] or
+                payload['max_input_tokens'] != MAX_INPUT_TOKENS or
+                payload['max_output_tokens'] != MAX_OUTPUT_TOKENS or
+                not isinstance(payload['instructions'], str) or
+                payload['response_schema'] != SCHEMA or
+                not isinstance(payload['input'], dict) or
+                set(payload['input']) != {'excerpts', 'approved_rules'}):
+            raise ValueError()
+        prompt_input = json.dumps(payload['input'], ensure_ascii=False, separators=(',', ':'))
+        if len(request) + 1024 > MAX_INPUT_TOKENS or len(prompt_input.encode('utf-8')) > MAX_REQUEST_BYTES:
+            raise ValueError()
+        if expected_pricing is not None and _pricing(default) != expected_pricing:
+            raise ValueError()
+        if before_dispatch:
+            before_dispatch()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        response = llm.complete_structured(
+            instructions=payload['instructions'],
+            input=[{"type": "text", "text": prompt_input}],
+            json_schema=payload['response_schema'],
+            schema_name='private-chat-discovery',
+            temperature=0,
+            max_tokens=MAX_OUTPUT_TOKENS,
+            timeout=remaining,
+            purpose='private-chat-discovery',
+        )
+        content = response.text
+        if not isinstance(content, str) or len(content.encode('utf-8')) > max_response_bytes:
+            raise ValueError()
+        usage = response.usage
+        input_tokens = getattr(usage, 'input_tokens', None)
+        output_tokens = getattr(usage, 'output_tokens', None)
+        return TransportResult(content, input_tokens, output_tokens)
+    except Exception:
+        # Provider errors and private excerpts must not escape to the shared review.
         raise ValueError('Private transport unavailable') from None
-    finally:
-        stopped.set()
-        # Interrupt header/body slow-drip waits as well as per-socket timeouts.
-        for sock in sockets:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-        for connection in connections:
-            close(connection)
 
 
-def _route(settings):
+def _route(settings, llm=None):
     policy = private_chat_evaluation_policy(settings)
-    route = (runtime_default_route() if policy and policy['route'] == 'runtime-default'
+    route = (runtime_default_route(llm) if policy and policy['route'] == 'runtime-default'
              else VERIFIED_ROUTES.get(policy.get('route')) if policy else None)
     if not policy:
         raise ValueError('Private evaluation disabled')
@@ -621,10 +502,10 @@ def _policy_digest(settings, route):
         'output_rate': route.output_microeur_per_token, 'identity': route.identity})
 
 
-def configured():
+def configured(llm=None):
     """No request/reservation: distinguish absent/unverified from attempted failure."""
     try:
-        _route(load_settings())
+        _route(load_settings(), llm)
         return True
     except Exception:
         return False
@@ -695,10 +576,10 @@ class Assessment:
 
 
 @store.serialized('sources')
-def _reserve(leads, *, now=None):
+def _reserve(leads, *, llm=None, now=None):
     stamp = store._now(now)
     settings = load_settings()
-    policy, route = _route(settings)
+    policy, route = _route(settings, llm)
     conn = store._connect()
     try:
         conn.execute('BEGIN IMMEDIATE')
@@ -817,12 +698,13 @@ def _fail(reservation):
 
 @store.serialized('sources')
 def _account_usage(reservation, response):
-    """Use the pinned buffered rates that funded this reservation, never new FX.
+    """Estimate the returned response at the initial route's buffered rates.
 
     Input charges every token at the maximum base/context/cache rate. Completion
     usage includes reasoning under the supported wire contract. Only bounded
-    integer usage is retained; response/content is never saved. This estimates
-    spend conservatively but does not establish the provider's invoice amount.
+    integer usage is retained; response/content is never saved. Host retries or
+    fallbacks may add attempts/rates not represented in this record, so it is
+    not a complete provider-spend record or invoice amount.
     """
     if not isinstance(response, TransportResult):
         return
@@ -909,14 +791,15 @@ def format_spend():
         'Missing/failed usage retains a positive reservation estimate; zero-priced calls without usage stay unknown.\n'
         'Reserved attempts: ' + str(data['calls']) + '; uncertain: ' + str(data['uncertain_calls']) + '\n'
         'Tokens (reported totals): ' + tokens(data) + '; missing usage: ' + str(data['missing_usage_calls']) + '\n'
-        'Month actual-route estimate: ' + eur(data['estimated_microeur']) + '\n'
+        'Month initial-route estimate: ' + eur(data['estimated_microeur']) + '\n'
+        'Retries/fallbacks may add provider charges not included in this estimate.\n'
         'Paid-equivalent comparison (not actual charges; ' + str(data['comparison_calls']) + ' calls): ' + eur(data['paid_equivalent_microeur']) + '\n')
     if data['cap_mode'] == 'no_cap':
         text += 'NO Tingle spending cap; provider billing can exceed €5. Worst-case estimate metadata: ' + eur(data['reserved_microeur']) + '\n'
     else:
         text += ('Reserved: ' + eur(data['reserved_microeur']) + ' / ' + eur(data['monthly_limit_microeur']) + '\n'
             'Remaining reserved budget: ' + eur(data['remaining_microeur']) + '\n'
-            'Lower estimates do not refund the hard cap. ')
+            'This blocks new Tingle requests, but is not a hard provider-bill cap; retries/fallbacks may exceed it. ')
     text += 'Retention: 62 days; lazy cleanup.'
     if data['daily']:
         text += '\nDaily estimates (last 7 days):\n' + '\n'.join(
@@ -932,14 +815,15 @@ def format_spend():
     return text
 
 
-def evaluate(snapshot, *, now=None):
-    """At most once per helper snapshot; errors are private, content-free, no fallback."""
+def evaluate(snapshot, *, llm=None, now=None):
+    """At most once per helper snapshot; failures stay private with no local-cue fallback."""
     private = (snapshot.get('chat_review') or {}).get('discovery')
     if not isinstance(private, dict) or private.get('_attempted'):
         return
     private['_attempted'] = True
     leads = private.get('matches') or []
-    if not configured():
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    if not configured(llm):
         private['evaluation_status'] = 'not_configured'
         private['_legacy_assessment'] = tuple(dict(lead) for lead in private.get('_legacy_matches', leads)
                                               if lead.get('_local_label'))
@@ -948,7 +832,7 @@ def evaluate(snapshot, *, now=None):
         return
     reservation = None
     try:
-        prepared = _reserve(leads, now=now)
+        prepared = _reserve(leads, llm=llm, now=now)
         if not prepared:
             return
         reservation, policy_digest, route, request, selected, entries = prepared
@@ -957,13 +841,16 @@ def evaluate(snapshot, *, now=None):
         def before_dispatch():
             with store.serialized_operation('sources'):
                 settings = load_settings()
-                _, current_route = _route(settings)
+                _, current_route = _route(settings, llm)
                 if _policy_digest(settings, current_route) != policy_digest:
                     raise ValueError('Policy changed before private dispatch')
                 for lead in selected:
                     revalidate(lead)
         before_dispatch()
-        kwargs = {'timeout_seconds': TIMEOUT_SECONDS, 'max_response_bytes': MAX_RESPONSE_BYTES}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        kwargs = {'timeout_seconds': min(TIMEOUT_SECONDS, remaining), 'max_response_bytes': MAX_RESPONSE_BYTES}
         if route.route == 'runtime-default':
             kwargs['before_dispatch'] = before_dispatch
         response = route.send(request, **kwargs)
@@ -978,14 +865,14 @@ def evaluate(snapshot, *, now=None):
 
 
 @store.serialized('sources')
-def persist(assessment, private, *, now=None):
+def persist(assessment, private, *, llm=None, now=None):
     """Revalidate and atomically ledger/receipt/stage validated survivors only."""
     stamp = store._now(now)
     conn = store._connect()
     try:
         conn.execute('BEGIN IMMEDIATE')
         settings = load_settings()
-        _, current_route = _route(settings)
+        _, current_route = _route(settings, llm)
         if _policy_digest(settings, current_route) != assessment.policy_digest:
             raise ValueError('Private evaluation policy changed')
         reservation = conn.execute('SELECT state FROM discovery_evaluation_reservations WHERE id=?',

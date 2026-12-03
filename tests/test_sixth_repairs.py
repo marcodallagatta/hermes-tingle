@@ -36,7 +36,7 @@ def _reserve_with_revision(item_id, revision):
 
 # ---- 1. reviewed candidate is not restaged by the next capped scan ----
 
-def test_reviewed_candidate_not_restaged_by_next_capped_scan(mailbox, capsys):
+def test_reviewed_candidate_not_restaged_by_next_capped_scan(mailbox):
     first = json.loads(plugin.handle_tool(None, {'action': 'scan_sources', 'lookback_days': 7}))
     lead = first['snapshot']['emails'][0]
     result = json.loads(plugin.handle_tool(None, {
@@ -45,10 +45,6 @@ def test_reviewed_candidate_not_restaged_by_next_capped_scan(mailbox, capsys):
         'source_generation': lead['source_generation']}))
     assert result['success']
     again = json.loads(plugin.handle_tool(None, {'action': 'scan_sources', 'lookback_days': 7}))
-    import source_snapshot
-    assert source_snapshot.main() == 0
-    helper = json.loads(capsys.readouterr().out)
-    assert helper == {'wakeAgent': False}
     assert again['snapshot']['emails'] == []
 
 
@@ -210,10 +206,10 @@ def test_rejected_regrant_leaves_gap_and_grant_untouched(env, mailbox):
     assert store.list_source_optins() == before
 
 
-def test_migration_gap_reaches_helper_after_second_narrowing(env, mailbox, monkeypatch, capsys):
+def test_migration_gap_reaches_private_hook_after_second_narrowing(env, mailbox, monkeypatch):
     original = sources._gws_bridge
 
-    def empty_mailbox(*args):
+    def empty_mailbox(*args, **kwargs):
         if args[2] == 'messages' and args[3] == 'list':
             return {'messages': []}
         return original(*args)
@@ -224,12 +220,28 @@ def test_migration_gap_reaches_helper_after_second_narrowing(env, mailbox, monke
     assert store.get_plugin_meta('gmail_coverage_gap') == 'unprovable_account_migration'
     # No scan or helper has had a chance to disclose this gap yet.
     assert 'opted in' in plugin.handle_command(env[1], 'source enable email 2', source=env[0])
-    assert source_snapshot.main() == 0
-    after = json.loads(capsys.readouterr().out)
-    snapshot = sources.collect_snapshot()
+    from types import SimpleNamespace
+    import hermes_tingle_plugin_input as private_input
+    collected = []
+    collect_snapshot = sources.collect_snapshot
+
+    def capture_snapshot(*args, **kwargs):
+        snapshot = collect_snapshot(*args, **kwargs)
+        collected.append(snapshot)
+        return snapshot
+
+    monkeypatch.setattr(sources, 'collect_snapshot', capture_snapshot)
+    result = private_input.handle_private_source_review(
+        SimpleNamespace(llm=None), platform="cron",
+        user_message=source_snapshot.build_review_trigger(),
+    )
+    assert result is not None
+    assert len(collected) == 1
+    snapshot = collected[0]
     assert snapshot['email_sync']['review_complete'] is False
     assert 'unprovable_account_migration' in snapshot['email_sync']['incomplete_reasons']
-    assert any('legacy scan caches' in e for e in after.get('source_snapshot', {}).get('errors', []))
+    shared = json.loads(result["context"])
+    assert any('legacy scan caches' in error for error in shared['source_snapshot'].get('errors', []))
 
 
 # ---- 4. duplicate list headers cannot bypass no-body-read filtering ----
@@ -238,7 +250,7 @@ def test_migration_gap_reaches_helper_after_second_narrowing(env, mailbox, monke
 def test_list_header_cannot_be_overridden_by_duplicate_empty_header(env, monkeypatch, order):
     stamp = env[4]; full = []
 
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         p = json.loads(args[-1])
         if args[2] == 'getProfile': return {'emailAddress': 'owner@example.invalid'}
         if args[2] == 'threads': return {'id': 't1', 'messages': [{'id': m} for m in order]}

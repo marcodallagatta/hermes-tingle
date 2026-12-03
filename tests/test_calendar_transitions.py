@@ -83,7 +83,7 @@ def test_reviewed_events_kept_from_same_single_provider_read(monkeypatch):
              dict(id='event',updated='v1',summary='Synthetic performance',description='Pre-show duration unknown',start={'dateTime':'2027-01-04T16:30:00Z'},end={'dateTime':'2027-01-04T18:30:00Z'})]
     for record in records:store.mark_source_reviewed('calendar','synthetic:'+record['id'],'v1',source_generation=store.source_generation('calendar'))
     calls=[]
-    monkeypatch.setattr(sources,'_gws_bridge',lambda *a:calls.append(a) or {'items':records})
+    monkeypatch.setattr(sources,'_gws_bridge',lambda *a,**k:calls.append(a) or {'items':records})
     items=sources._read_calendar_events({'id':'synthetic','summary':'Synthetic'},NOW,7)
     assert not items and len(calls)==1
     assert len(items.transition_context)==2 and len(build(items.transition_context)['pairs'])==1
@@ -304,7 +304,7 @@ def test_calendar_receipt_uses_generation_captured_before_event_fetch(monkeypatc
     items.transition_context = pair_events
     monkeypatch.setattr(sources, '_read_calendars', lambda: [{'id': 'synthetic', 'summary': 'Synthetic'}])
 
-    def revoke_and_regrant_after_read(*args):
+    def revoke_and_regrant_after_read(*args, **kwargs):
         store.disable_source('calendar')
         store.enable_source('calendar', enabled_by='synthetic re-consent')
         return items

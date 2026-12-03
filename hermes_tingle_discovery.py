@@ -122,7 +122,7 @@ def stage(receipt, *, now=None, _conn=None):
             conn.close()
 
 
-def stage_local_candidates(snapshot, *, now=None):
+def stage_local_candidates(snapshot, *, llm=None, now=None):
     """Private assessment OR explicitly unconfigured legacy lane; never failure fallback."""
     private = (snapshot.get('chat_review') or {}).get('discovery') or {}
     try:
@@ -131,12 +131,12 @@ def stage_local_candidates(snapshot, *, now=None):
         import hermes_tingle_discovery_assess as assess
     assessment = private.pop('_assessment', None)
     if assessment is not None:
-        return assess.persist(assessment, private, now=now)
+        return assess.persist(assessment, private, llm=llm, now=now)
     legacy = private.pop('_legacy_assessment', None)
     # A legacy copied helper calls this directly and never sets either marker.
     # Accept only the old local-cue shape (no receipt/action label) and only while
     # evaluation is unconfigured; an attempted evaluation never falls back.
-    if legacy is None and not private.get('_attempted') and not assess.configured():
+    if legacy is None and not private.get('_attempted') and not assess.configured(llm):
         # The collector preserves local cues separately from the ordinary-text
         # excerpt selection; use that lane first so ordinary messages cannot
         # starve a later cue under the shared candidate cap. Old snapshots that

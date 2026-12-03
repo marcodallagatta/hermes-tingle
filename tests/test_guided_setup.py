@@ -569,7 +569,7 @@ def test_no_source_probe_or_grant_until_single_start_approval(guided, monkeypatc
 def test_job_confirmation_holds_no_policy_mutation_lock(guided):
     import hermes_tingle_resources as resources
     home, data, source, ctx = guided
-    def unlocked(*args):
+    def unlocked(*args, **kwargs):
         assert home not in getattr(resources._local, 'held', {})
         return None
     ctx.ask_choice = unlocked
@@ -603,7 +603,7 @@ def test_profile_home_switch_while_waiting_for_start_cannot_create(guided, monke
     home, data, source, ctx = guided
     other = home / 'other'
     other.mkdir()
-    def switch(*args):
+    def switch(*args, **kwargs):
         monkeypatch.setattr(hermes_constants, 'get_hermes_home', lambda: other)
         return 'start'
     ctx.ask_choice = switch
@@ -686,7 +686,7 @@ def test_consumed_bootstrap_cannot_be_retried_after_failed_write(guided, monkeyp
     import hermes_tingle_setup as setup
     home, data, source, ctx = guided
     preview(guided)
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError('synthetic private diagnostic')
     monkeypatch.setattr(setup, 'write_policy', fail)
     out = reply(ctx, source, 'confirm', 'WRITE')
@@ -734,7 +734,7 @@ def test_draft_and_consumed_marker_renames_are_directory_durable(guided, monkeyp
     preview(guided)
     assert directory_syncs  # Draft renames survive a crash, not just file bytes.
     real_writer = setup.write_policy
-    def checked_write(*args):
+    def checked_write(*args, **kwargs):
         assert any(directory_syncs)  # Consumption is durable before policy commit.
         return real_writer(*args)
     monkeypatch.setattr(setup, 'write_policy', checked_write)

@@ -59,7 +59,7 @@ def test_reconciliation_reads_all_pages_and_queues_history_before_advancing(isol
     monkeypatch.setattr(sources, '_read_gmail_history', lambda cursor: (['old-import'], '120'))
     mock_pending_reader(monkeypatch, lambda mid, **kwargs: {'source_id': mid})
     calls = []
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         params = json.loads(args[args.index('--params')+1])
         calls.append(params)
         if 'pageToken' not in params:
@@ -89,7 +89,7 @@ def test_failed_reconciliation_page_keeps_partial_ids_and_processes_healthy_hist
     monkeypatch.setattr(sources, '_read_gmail_profile_history_id', lambda: '110')
     monkeypatch.setattr(sources, '_read_gmail_history', lambda cursor: (['new'], '120'))
     mock_pending_reader(monkeypatch, lambda mid, **kwargs: {'source_id': mid})
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         params = json.loads(args[args.index('--params')+1])
         if 'pageToken' in params:
             raise sources.SourceReadError('synthetic timeout')
@@ -300,7 +300,7 @@ def test_history_reader_paginates_only_new_message_events(monkeypatch):
         },
     ]
 
-    def fake_bridge(*args):
+    def fake_bridge(*args, **kwargs):
         params = json.loads(args[args.index("--params") + 1])
         calls.append(params)
         return pages[len(calls) - 1]
@@ -364,7 +364,7 @@ def test_failed_history_cursor_falls_back_to_consented_window_reconciliation(mon
     monkeypatch.setattr(sources.store, "gmail_sync_state", lambda: state)
     monkeypatch.setattr(sources, "_read_gmail_history", lambda cursor: (_ for _ in ()).throw(sources.SourceReadError("expired")))
     monkeypatch.setattr(sources, "_read_gmail_profile_history_id", lambda: "200")
-    def list_page(*args):
+    def list_page(*args, **kwargs):
         params = json.loads(args[args.index("--params")+1])
         searches.append(params["q"])
         return {"messages": [{"id": "old-new"}]}
@@ -398,7 +398,7 @@ def test_due_review_rotates_failed_checks_and_manual_items_without_changing_them
     monkeypatch.setattr(sources, "_read_email_completion_signals", lambda: ([], []))
     monkeypatch.setattr(sources, "_read_calendars", lambda: [])
     attempted = []
-    def fail_bridge(*args):
+    def fail_bridge(*args, **kwargs):
         params = json.loads(args[args.index("--params") + 1])
         attempted.append(params["id"])
         raise sources.SourceReadError("synthetic failure")
@@ -426,7 +426,7 @@ def test_due_reply_check_uses_thread_metadata_and_detects_reply(isolated_store, 
     monkeypatch.setattr(sources.store, "list_items", lambda **kwargs: [])
     calls = []
 
-    def fake_bridge(*args):
+    def fake_bridge(*args, **kwargs):
         params = json.loads(args[args.index("--params") + 1])
         calls.append(params)
         return {"id": "thread-1", "messages": [
@@ -458,7 +458,7 @@ def test_due_reply_check_reports_no_reply_for_old_thread(monkeypatch):
         "completion_signal": "source_email_reply_received",
     }
     monkeypatch.setattr(sources.store, "list_items", lambda **kwargs: [])
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"id": "thread-1", "messages": [
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"id": "thread-1", "messages": [
         {"id": "sent-1", "labelIds": ["SENT"], "internalDate": "1000"},
     ]})
 
@@ -471,7 +471,7 @@ def test_due_reply_check_reports_no_reply_for_old_thread(monkeypatch):
 def test_equal_timestamp_inbound_reply_is_not_treated_as_no_reply(monkeypatch):
     item = {"id": "HT-ABC123", "source_type": "email", "source_ref": "gmail:a1d5d4103d619e71d41f4d8e96798978615d95d0ed9f31a860b4524840fd8ccf/thread-1#sent-1",
             "completion_signal": "source_email_reply_received"}
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"id": "thread-1", "messages": [
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"id": "thread-1", "messages": [
         {"id": "sent-1", "labelIds": ["SENT"], "internalDate": "1000"},
         {"id": "reply-1", "labelIds": ["INBOX"], "internalDate": "1000"},
     ]})
@@ -500,7 +500,7 @@ def test_invalid_reply_watch_anchor_does_not_claim_no_reply(monkeypatch):
 def test_malformed_thread_record_never_claims_no_reply(monkeypatch, bad_message):
     item = {"id": "HT-ABC123", "source_type": "email", "source_ref": "gmail:a1d5d4103d619e71d41f4d8e96798978615d95d0ed9f31a860b4524840fd8ccf/thread-1#sent-1",
             "completion_signal": "source_email_reply_received"}
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"id": "thread-1", "messages": [
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"id": "thread-1", "messages": [
         {"id": "sent-1", "labelIds": ["SENT"], "internalDate": "1000"}, bad_message]})
     checks, errors = sources._read_email_reply_checks([item])
     assert checks == []
@@ -514,7 +514,7 @@ def test_unverified_thread_identity_never_claims_no_reply(monkeypatch, thread_id
     payload = {"messages": [{"id": "sent-1", "labelIds": ["SENT"], "internalDate": "1000"}]}
     if thread_id is not None:
         payload["id"] = thread_id
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: payload)
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: payload)
     checks, errors = sources._read_email_reply_checks([item])
     assert checks == [] and errors
 
@@ -524,7 +524,7 @@ def test_missing_inbound_timestamp_does_not_claim_no_reply(monkeypatch):
         "id": "HT-ABC123", "source_type": "email", "source_ref": "gmail:a1d5d4103d619e71d41f4d8e96798978615d95d0ed9f31a860b4524840fd8ccf/thread-1#sent-1",
         "completion_signal": "source_email_reply_received",
     }
-    monkeypatch.setattr(sources, "_gws_bridge", lambda *args: {"id": "thread-1", "messages": [
+    monkeypatch.setattr(sources, "_gws_bridge", lambda *args,**kwargs: {"id": "thread-1", "messages": [
         {"id": "sent-1", "labelIds": ["SENT"], "internalDate": "1000"},
         {"id": "reply-1", "labelIds": ["INBOX"], "snippet": "I got this."},
     ]})
@@ -570,7 +570,7 @@ def test_trash_review_rotates_across_more_than_one_hundred_active_items(monkeypa
     records = [{'id': f'HT-{n:06X}', 'source_type': 'email', 'source_ref': f'gmail:a1d5d4103d619e71d41f4d8e96798978615d95d0ed9f31a860b4524840fd8ccf/thread-{n}', 'completion_signal': 'source_email_trashed'} for n in range(126)]
     monkeypatch.setattr(sources.store, 'list_items', lambda **kw: records[kw.get('offset', 0):kw.get('offset', 0) + kw['limit']])
     calls = []
-    def bridge(*args):
+    def bridge(*args, **kwargs):
         thread = json.loads(args[args.index('--params') + 1])['id']
         calls.append(thread)
         return {'id': thread, 'messages': [{'id': 'm', 'labelIds': ['INBOX']}]}
@@ -600,7 +600,7 @@ def test_trash_check_failures_rotate_without_leaking_provider_text(monkeypatch):
     records = [{'id': f'HT-{n:06X}', 'source_type': 'email', 'source_ref': f'gmail:a1d5d4103d619e71d41f4d8e96798978615d95d0ed9f31a860b4524840fd8ccf/secret-{n}', 'completion_signal': 'source_email_trashed'} for n in range(30)]
     monkeypatch.setattr(sources.store, 'list_items', lambda **kw: records[kw.get('offset', 0):kw.get('offset', 0) + kw['limit']])
     seen = []
-    def fail(*args):
+    def fail(*args, **kwargs):
         seen.append(json.loads(args[args.index('--params') + 1])['id'])
         raise sources.SourceReadError('secret provider body')
     monkeypatch.setattr(sources, '_gws_bridge', fail)

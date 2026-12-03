@@ -337,12 +337,17 @@ def test_partial_optin_empty_enabled_calendar_remains_actionable(monkeypatch):
     assert source_snapshot.build_agent_input(snap) != '{"wakeAgent": false}'
 
 
-def test_actual_source_helper_is_quiet_when_sources_off(capsys):
+def test_cron_hook_context_is_silent_when_sources_off():
+    from types import SimpleNamespace
+    import hermes_tingle_plugin_input as private_input
+
     off()
-    assert source_snapshot.main() == 0
-    captured = capsys.readouterr()
-    assert captured.out.strip() == '{"wakeAgent": false}'
-    assert captured.err == ''
+    result = private_input.handle_private_source_review(
+        SimpleNamespace(llm=None),
+        platform="cron",
+        user_message=source_snapshot.build_review_trigger(),
+    )
+    assert json.loads(result["context"]) == {"wakeAgent": False}
 
 
 def test_calendar_candidate_epoch_survives_snapshot_and_stale_ack_does_not_suppress(monkeypatch):
@@ -496,7 +501,6 @@ subprocess.Popen=forbidden
         observe_source(SimpleNamespace(platform='telegram', user_id='42', chat_id='42',
                                        chat_type='dm'))
         discovery_text = 'I will send the signed form next week.'
-        timestamp = store._now().timestamp() - 60
         (runtime/'hermes_state.py').write_text(f'''DEFAULT_DB_PATH = "synthetic-state.db"
 class SessionDB:
     def __init__(self, path, read_only=False):
@@ -504,58 +508,37 @@ class SessionDB:
     def find_session_by_origin(self, *, platform, chat_id):
         return "session-synthetic" if platform == "telegram" and chat_id == "42" else None
     def get_messages(self, session_id, limit=None, latest=False, include_ancestors=None):
-        assert session_id == "session-synthetic" and latest is True and include_ancestors is False
-        return [{{"role":"user", "content":{discovery_text!r}, "timestamp":{timestamp!r}}}]
+        raise AssertionError('marker-only helper must not read private chat history')
 ''')
-    if helper == 'source_snapshot.py' and evaluation_enabled:
-        # A separate synthetic bootstrap installs a FAKE verified adapter; the
-        # copied production helper still performs wiring/collection/evaluation/
-        # atomic staging/sanitizing with repository PYTHONPATH absent.
-        with (runtime/'sitecustomize.py').open('a') as boot:
-            boot.write(f'\nimport sys\nsys.path.insert(0, {str(plugin_root)!r})\n')
-            boot.write('''import json
-import hermes_tingle_discovery_assess as assess
-def send(request, **kwargs):
-    entries=json.loads(request)['input']['excerpts']
-    assert len(entries)==1
-    assert set(entries[0])=={'id','excerpt','clipped'}
-    return json.dumps({'results':[{'id':e['id'],'decision':'keep','label':'Send the signed form','evidence':e['excerpt']} for e in entries]})
-route=assess.VerifiedRoute('synthetic-fixed','synthetic-pinned','synthetic-v1',1,2,send)
-assess.VERIFIED_ROUTES={route.route:route}
-''')
+
     item = store.add_item(title='Synthetic copied-helper missed deadline', hard_deadline=True,
                          due_at=NOW-timedelta(days=1), next_check_at=NOW-timedelta(days=2))
+    assert item is not None
     env = {'PATH': '/usr/bin:/bin', 'HOME': str(tmp_path), 'HERMES_HOME': str(tmp_path),
            'TMPDIR': str(tmp_path), 'PYTHONPATH': str(runtime)}
     child = _REAL_POPEN([sys.executable, str(installed)], cwd=tmp_path, env=env,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     out, err = child.communicate(timeout=10)
     assert child.returncode == 0, err
-    assert item['id'] in out and 'Synthetic copied-helper missed deadline' in out
-    assert 'missed' in out
-    if helper == 'source_snapshot.py':
-        payload=json.loads(out)
-        assert 'case_merge_guidance' in payload
-        assert 'SAME current awaited outcome' in payload['case_merge_guidance']
-        assert 'Distinct obligations' in payload['case_merge_guidance']
-        assert 'never confirms the merge itself' in payload['case_merge_guidance']
-        assert 'authenticated paginated preview' in payload['case_merge_guidance']
-        assert 'case_merge_context' in payload['source_snapshot']
-        assert 'discovery' not in payload['source_snapshot']['chat_review']
+    if helper == 'due_alerts.py':
+        assert item['id'] in out and 'Synthetic copied-helper missed deadline' in out
+        assert 'missed' in out
+        assert store.get_item(item['id'])['status'] == 'missed'
+    else:
+        assert json.loads(out) == {"wakeAgent": True, "tingle_source_review": True}
+        assert item['id'] not in out
+        assert 'Synthetic copied-helper missed deadline' not in out
         assert discovery_text is not None
-        assert discovery_text.casefold() not in out.casefold()
+        assert discovery_text not in out
+        assert 'CR-' not in out and 'evaluation_status' not in out
+        assert store.get_item(item['id'])['status'] == 'open'
         conn = store._connect()
         try:
             candidates = [dict(row) for row in conn.execute(
                 'SELECT * FROM hermes_tingle_chat_discovery_candidates')]
-            assert conn.execute('SELECT COUNT(*) FROM hermes_tingle_items').fetchone()[0] == 1
+            assert candidates == []
         finally:
             conn.close()
-        # Both verified evaluation and unconfigured legacy discovery preserve the suggestion.
-        assert len(candidates) == 1 and candidates[0]['action_label'] == 'Send the signed form', (out, err)
-        assert candidates[0]['source_locator'] not in out
-        assert 'CR-' not in out and 'evaluation_status' not in out
-    assert store.get_item(item['id'])['status'] == 'missed'
 
 
 def test_multiple_elapsed_recurring_windows_each_get_unresolved_identity():

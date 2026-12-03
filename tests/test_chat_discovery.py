@@ -246,40 +246,37 @@ def test_scan_sources_real_collector_hides_discovery_from_group(discovery_env, m
     assert 'signed form' not in json.dumps(result).casefold()
 
 
-def test_snapshot_main_real_wiring_stages_and_sanitizes(discovery_env, tmp_path, monkeypatch, capsys):
-    import sys
-    import types
+def test_registered_pre_llm_hook_stages_and_sanitizes(discovery_env):
     import source_snapshot
     store.disable_source('email')
     store.disable_source('calendar')
-    posts = [message('I will send the signed form next week')]
-    class _StateDB:
-        def __init__(self, path, read_only=False):
-            assert read_only is True
+    excerpt = 'I will send the signed form next week'
+    hooks = {}
+    ctx = SimpleNamespace(
+        llm=None,
+        register_hook=lambda name, callback: hooks.__setitem__(name, callback),
+    )
+    plugin.integrate(ctx)
+    assert callable(hooks['pre_llm_call'])
+    # Runtime integration wires the real Hermes reader; install the synthetic
+    # source callbacks afterward so this test never reads retained history.
+    wire([message(excerpt)])
 
-        def find_session_by_origin(self, *, platform, chat_id, **kwargs):
-            return 'session-synthetic' if chat_id == '42' else None
-
-        def get_messages(self, session_id, limit=None, latest=False, **kwargs):
-            return posts
-
-    module = types.ModuleType('hermes_state')
-    setattr(module, 'DEFAULT_DB_PATH', str(tmp_path / 'state.db'))
-    setattr(module, 'SessionDB', _StateDB)
-    monkeypatch.setitem(sys.modules, 'persistence_assembly', None)
-    monkeypatch.setitem(sys.modules, 'hermes_state', module)
-    assert source_snapshot.main() == 0
-    out = capsys.readouterr().out
-    assert json.loads(out) == {'wakeAgent': False}
+    result = hooks['pre_llm_call'](
+        platform='cron', user_message=source_snapshot.build_review_trigger(),
+    )
+    assert isinstance(result, dict)
+    shared = json.loads(result['context'])
+    assert shared == {'wakeAgent': False}
     conn = store._connect()
     try:
         rows = [dict(row) for row in conn.execute(
             'SELECT * FROM hermes_tingle_chat_discovery_candidates')]
     finally:
         conn.close()
-    assert len(rows) == 1 and rows[0]['action_label'] == 'Send the signed form'  # unconfigured: legacy cue
-    assert rows[0]['source_locator'] not in out and store.list_items() == []
-    assert 'send the signed form' not in out.casefold()
+    assert len(rows) == 1 and rows[0]['action_label'] == 'Send the signed form'
+    assert excerpt not in json.dumps(rows)
+    assert rows[0]['source_locator'] not in json.dumps(shared)
     assert store.list_items() == []
 
 
@@ -352,53 +349,58 @@ def test_group_scan_with_active_title_match_reads_owner_dm_but_hides_discovery(d
 
 
 @pytest.mark.parametrize('failure', ['resolver', 'reader', 'staging'])
-def test_helper_private_exception_text_never_leaks_to_output_or_diagnostics(
+def test_registered_hook_private_exception_text_never_leaks(
         discovery_env, monkeypatch, capsys, failure):
-    import sys
-    import types
     import source_snapshot
     store.disable_source('email')
     store.disable_source('calendar')
     private = 'PRIVATE SYNTHETIC EXCEPTION DETAIL'
+    excerpt = 'I will send the signed form next week'
     calls = {'resolver': 0, 'reader': 0, 'staging': 0}
 
-    class _SyntheticStateDB:
-        def __init__(self, path, read_only=False):
-            assert read_only is True
+    def resolve(platform, chat_id):
+        calls['resolver'] += 1
+        if failure == 'resolver':
+            raise RuntimeError(private)
+        return ['session-synthetic']
 
-        def find_session_by_origin(self, **kwargs):
-            calls['resolver'] += 1
-            if failure == 'resolver':
-                raise RuntimeError(private)
-            return 'session-synthetic'
+    def read(session_id, limit=None):
+        calls['reader'] += 1
+        if failure == 'reader':
+            raise RuntimeError(private)
+        return [message(excerpt)]
 
-        def get_messages(self, *args, **kwargs):
-            calls['reader'] += 1
-            if failure == 'reader':
-                raise RuntimeError(private)
-            return [message('I will send the signed form next week')]
+    import hermes_tingle_plugin_input as plugin_input
+    original_stage = plugin_input.stage_local_candidates
 
-    module = types.ModuleType('hermes_state')
-    setattr(module, 'DEFAULT_DB_PATH', 'synthetic-state.db')
-    setattr(module, 'SessionDB', _SyntheticStateDB)
-    monkeypatch.setitem(sys.modules, 'persistence_assembly', None)
-    monkeypatch.setitem(sys.modules, 'hermes_state', module)
-    original_stage = discovery.stage_local_candidates
-
-    def stage(snapshot):
+    def stage(snapshot, **kwargs):
         calls['staging'] += 1
         if failure == 'staging':
             raise RuntimeError(private)
-        return original_stage(snapshot)
+        return original_stage(snapshot, **kwargs)
 
-    monkeypatch.setattr(discovery, 'stage_local_candidates', stage)
-    assert source_snapshot.main() == 0
+    monkeypatch.setattr(plugin_input, 'stage_local_candidates', stage)
+    hooks = {}
+    ctx = SimpleNamespace(
+        llm=None,
+        register_hook=lambda name, callback: hooks.__setitem__(name, callback),
+    )
+    plugin.integrate(ctx)
+    # Integration replaces the inert interfaces with Hermes adapters; install
+    # synthetic callbacks after it to keep the test isolated from retained data.
+    sources.set_chat_history_interfaces(resolve, read)
+    result = hooks['pre_llm_call'](
+        platform='cron', user_message=source_snapshot.build_review_trigger(),
+    )
+    assert isinstance(result, dict)
     captured = capsys.readouterr()
-    assert private not in captured.out and private not in captured.err
-    assert captured.out.strip() == '{"wakeAgent": false}'
+    visible = result['context'] + captured.out + captured.err
+    assert private not in visible
+    assert excerpt not in visible
     assert calls['resolver'] > 0
     assert calls['reader'] == (0 if failure == 'resolver' else 1)
     assert calls['staging'] == 1
+    assert store.list_items() == []
 
 
 @pytest.mark.parametrize('source_ref', [
@@ -882,7 +884,7 @@ def test_staging_rejects_stale_receipt(discovery_env, change):
 def test_choice_revalidates_exact_preview_owner_policy_scope_and_expiry(discovery_env, change, answer):
     candidate = staged_candidate()
     chooser_calls = []
-    def choose(*args):
+    def choose(*args, **kwargs):
         chooser_calls.append(args)
         if change == 'owner': discovery_env.user_id = '99'
         elif change == 'dm': discovery_env.chat_type = None

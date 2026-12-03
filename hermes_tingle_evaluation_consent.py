@@ -104,8 +104,8 @@ def handle(ctx, source, args):
                 return 'Private-chat filter confirmation unavailable; nothing changed.'
             try:
                 choice = chooser(policy.EVALUATION_DISCLOSURE + '\nEnable the filter for private-chat suggestions?',
-                                 [{'value': 'enable', 'label': 'Enable — €5/month cap'},
-                                  {'value': 'no-cap', 'label': 'Enable — no monthly spending cap'},
+                                 [{'value': 'enable', 'label': 'Enable — €5/month reservation limit'},
+                                  {'value': 'no-cap', 'label': 'Enable — no reservation limit (uncapped spend)'},
                                   {'value': 'cancel', 'label': 'Cancel'}])
             except Exception:
                 return 'Private-chat filter confirmation unavailable; nothing changed.'
